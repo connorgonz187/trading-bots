@@ -1,4 +1,8 @@
-# Bot C — ORB short-only, fixed 2R bracket
+# Bot C — ORB short-only, ATR-capped target bracket
+
+> **The target is not a fixed 2R.** It is min(`ORB_R` × opening-range height,
+> `ORB_TARGET_ATR_MULT` × ATR(14)), which came to 0.38–0.99R over
+> 2026-11-24..30. Older notes below that say "2R" describe the earlier setup.
 
 Alpaca paper account `PA3ZMXLQJZXX`. **See the [top-level README](../README.md)**
 for how the strategy works, the safeguards, and how to run everything — this
@@ -10,15 +14,15 @@ Bot C and Bot B run **byte-identical code**. Only `.env` differs:
 
 | Flag | Bot C | Bot B |
 |---|---|---|
-| `ORB_LONGS` | **false** | true |
+| `ORB_LONGS` | false | false (since 2026-11-23) |
 | `ORB_SHORTS` | true | true |
-| `ORB_TRAILING` | **false** (fixed 2R) | true (ATR trail) |
+| `ORB_TRAILING` | **false** (ATR-capped target) | true (ATR trail) |
 
 Everything else — scan filters, risk caps, regime gate, sizing — is identical,
 so the comparison stays clean.
 
 > If you edit `stockbot.js`, `alpaca.js`, `scan.js`, `strategy.js`, `notify.js`
-> or `flatten.js`, **copy it to `bot b/` too.** They must stay identical or the
+> or `flatten.js`, **copy it to `bot b/` and `bot f/` too.** They must stay identical or the
 > B-vs-C comparison means nothing.
 
 ## Result so far

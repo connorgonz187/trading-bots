@@ -67,6 +67,7 @@
  *     to kill the entire cycle (213 lost cycles per account, ~8% of the session).
  */
 import "dotenv/config";
+import { createHash } from "crypto";
 import {
   readFileSync,
   existsSync,
@@ -74,6 +75,7 @@ import {
   appendFileSync,
   mkdirSync,
   renameSync,
+  copyFileSync,
 } from "fs";
 import {
   getClock,
@@ -82,10 +84,14 @@ import {
   getOrders,
   getOrder,
   cancelAllOrders,
+  cancelOrder,
+  placeStopOrder,
   closePosition,
   placeBracketBuy,
   placeBracketSell,
   placeMarket,
+  placeOtoEntry,
+  getOrderNested,
   placeTrailingStop,
   recentBars,
   getAsset,
@@ -97,6 +103,7 @@ import {
 import { sessionVWAP } from "./strategy.js";
 import { loadDayStance } from "./regime-gate.js";
 import { sendSms } from "./notify.js";
+import { liveNewsScore } from "./newsContext.js";
 
 const OR_MIN = parseInt(process.env.ORB_MINUTES || "15", 10);
 const R = parseFloat(process.env.ORB_R || "2");
@@ -156,6 +163,20 @@ const REGIME_SYM = process.env.ORB_REGIME_SYMBOL || "SPY";
 // a large, unvalidated change to a live account, so it is a knob to TEST, not a
 // default to assume. Suggested values: 0.10 (31% neutral) or 0.15 (47%).
 const REGIME_BAND = Math.abs(parseFloat(process.env.ORB_REGIME_BAND_PCT ?? "0") || 0) / 100;
+// Shadow entry gate (2026-11-30). Same SPY-vs-VWAP idea, but needing a decisive
+// excursion (band) held for N consecutive 5-min bars. LOG-ONLY by default: it
+// prints "would block" and trades anyway, so it can be measured against fills
+// before it is allowed to veto anything. Computed statelessly from the SPY bars
+// already fetched (VWAP is re-evaluated at each of the last N bars).
+const SHADOW_BAND = (() => {
+  const v = parseFloat(process.env.ORB_REGIME_SHADOW_BAND_PCT ?? "");
+  return Number.isFinite(v) && v >= 0 ? v / 100 : 0.001; // default 0.10%
+})();
+const CONFIRM_CYCLES = (() => {
+  const v = parseInt(process.env.ORB_REGIME_CONFIRM_CYCLES ?? "", 10);
+  return Number.isFinite(v) && v >= 1 ? v : 2;
+})();
+const CONFIRM_ENFORCE = (process.env.ORB_REGIME_CONFIRM_MODE || "log").toLowerCase() === "enforce";
 const MAX_POSITIONS = parseInt(process.env.ORB_MAX_POSITIONS || "4", 10);
 const MAX_PER_SECTOR = parseInt(process.env.ORB_MAX_PER_SECTOR || "2", 10);
 const MAX_DAILY_LOSS = parseFloat(process.env.ORB_MAX_DAILY_LOSS || "150");
@@ -169,14 +190,187 @@ const TARGET_ATR_MULT = parseFloat(process.env.ORB_TARGET_ATR_MULT || "2");
 const TRAIL_ATR_MULT = parseFloat(process.env.ORB_TRAIL_ATR_MULT || "2");
 const TRAIL_MIN_PCT = parseFloat(process.env.ORB_TRAIL_MIN_PCT || "1") / 100;
 
+// Protective GTC stop for a position the bot could NOT close (EOD flatten or
+// stranded retry). 2026-11-27: day-TIF bracket legs expired at the 13:00 half-day
+// close and C/F carried NVDA/RIG shorts over a weekend with no stop at all.
+// Ships as "log" (print what it would place) per the log-first rule; "on" places
+// it; "off" disables. Distance is a % of the current price.
+const PROTECT_STOP = (process.env.ORB_PROTECT_STOP || "log").toLowerCase();
+const PROTECT_STOP_PCT = (() => {
+  const v = parseFloat(process.env.ORB_PROTECT_STOP_PCT ?? "");
+  return Number.isFinite(v) && v > 0 ? v / 100 : 0.03;
+})();
+// Time-in-force for the EXIT legs (bracket stop/target, trailing stop). 2026-12-01
+// (report rank 1): day-TIF legs expired at the 13:00 close on 2026-11-27 and C/F
+// carried NVDA/RIG shorts over a weekend with no stop. GTC legs survive a missed
+// flatten; every flatten path cancels a symbol's orders before closing it.
+// ORB_EXIT_TIF=day restores the old behaviour.
+const EXIT_TIF = (process.env.ORB_EXIT_TIF || "gtc").toLowerCase() === "day" ? "day" : "gtc";
+// Log-first guards (report ranks 2 and 5). log = print "would skip", trade anyway;
+// enforce = skip; off = silent.
+const RISK_GUARDS = (() => {
+  const m = (process.env.ORB_RISK_GUARDS || "log").toLowerCase();
+  return m === "off" || m === "enforce" ? m : "log";
+})();
+const MAX_RISK_MULT = (() => {
+  const v = parseFloat(process.env.ORB_MAX_RISK_MULT ?? "");
+  return Number.isFinite(v) && v > 0 ? v : 1.5;
+})();
+// Short-sale hygiene (rank 3). Paper fills shorts that live would refuse or fill
+// worse: hard-to-borrow names need a locate and pay borrow fees, and under Rule
+// 201 (SEC 2010-26) a short may only print above the national best bid for the
+// rest of the day of a ≥10% drop and the whole next day. log = print, trade
+// anyway; enforce = skip (unknown status also skips — fail closed); off = silent.
+// 2026-12-01: see reports/ORB win rate and loss control.md (rank 3).
+const SHORT_HYGIENE = (() => {
+  const m = (process.env.ORB_SHORT_HYGIENE || "log").toLowerCase();
+  return m === "off" || m === "enforce" ? m : "log";
+})();
+const SSR_PCT = (() => {
+  const v = parseFloat(process.env.ORB_SSR_PCT ?? "");
+  return Number.isFinite(v) && v > 0 ? v / 100 : 0.1;
+})();
+// Where the opening-range LEVELS come from (rank 4). IEX carries a few % of US
+// volume, but stops elect on consolidated prints, so an IEX range high can sit
+// below the real one and a "break" can fire while the true low still holds. SIP
+// bars are free once ≥15 min old, so from OPEN+OR_MIN+16 min (~10:01 ET) the
+// opening range can come from the full tape. 2026-12-01: see
+// reports/ORB win rate and loss control.md (rank 4).
+// iex = old behaviour; log = compare and print disagreements, trade IEX (default);
+// sip = trade SIP levels when complete, else IEX.
+const LEVELS_FEED = (() => {
+  const m = (process.env.ORB_LEVELS_FEED || "log").toLowerCase();
+  return m === "iex" || m === "sip" ? m : "log";
+})();
+
 const OPEN = 570; // 9:30 ET
-const LAST_ENTRY = parseInt(process.env.ORB_LAST_ENTRY || "690", 10); // 11:30 ET
+// 2026-12-01: accept "HH:MM" (what .env.example shows) as well as minutes past
+// midnight. parseInt("15:30") was 15, i.e. 00:15, so a bot configured from the
+// example silently never entered. Anything unusable falls back to 11:30 ET.
+// Shared by ORB_LAST_ENTRY and ORB_FIRST_ENTRY: "HH:MM" or minutes past midnight.
+// NaN when unusable (callers decide the fallback).
+const HHMM_RE = /^(\d{1,2}):(\d{2})$/;
+function parseHHMM(raw) {
+  const s = String(raw ?? "").trim();
+  const m = HHMM_RE.exec(s);
+  if (m) return +m[1] * 60 + +m[2];
+  return parseInt(s, 10);
+}
+const LAST_ENTRY = (() => {
+  const raw = String(process.env.ORB_LAST_ENTRY ?? "").trim();
+  if (HHMM_RE.test(raw)) return parseHHMM(raw); // HH:MM was never range-checked; keep it so
+  const v = parseHHMM(raw);
+  return Number.isFinite(v) && v > OPEN ? v : 690;
+})();
+// 2026-12-02: earliest-entry knob, log-first (reports/ORB entry-time analysis 2026-12-02.md).
+// Empty = no rule. Unusable time → no rule, with a warning.
+const FIRST_ENTRY = (() => {
+  const raw = String(process.env.ORB_FIRST_ENTRY ?? "").trim();
+  if (!raw) return null;
+  const v = parseHHMM(raw);
+  if (Number.isFinite(v) && v >= 0 && v < 1440) return v;
+  console.log(`ORB_FIRST_ENTRY=${raw} is not HH:MM or minutes past midnight — no earliest-entry rule.`);
+  return null;
+})();
+// log = print "would skip", trade anyway (default); enforce = skip; off = ignore FIRST_ENTRY.
+const FIRST_ENTRY_MODE = (() => {
+  const m = (process.env.ORB_FIRST_ENTRY_MODE || "log").toLowerCase();
+  if (m === "off" || m === "enforce" || m === "log") return m;
+  console.log(`ORB_FIRST_ENTRY_MODE=${m} unknown (off|log|enforce) — using log.`);
+  return "log";
+})();
 const FLATTEN = 950; // 15:50 ET — leaves the 15:50 + 15:55 cycles to confirm closes before the bell
+// Minutes before the ACTUAL close to flatten. FLATTEN above is the normal-day
+// ceiling; on early-close days (2026-11-27 closed 13:00) the bot now flattens at
+// next_close − this, read live from /v2/clock. On a normal day that is
+// 16:00 − 10 = 15:50, i.e. identical to the old behaviour.
+const FLATTEN_LEAD = (() => {
+  const v = parseInt(process.env.ORB_FLATTEN_LEAD_MIN ?? "", 10);
+  return Number.isFinite(v) && v >= 0 ? v : 10; // garbage must never disable the flatten
+})();
 const WATCHLIST = "watchlist.csv";
 const TRADELOG = process.env.STOCK_TRADELOG || "stock-trades.csv";
 const STATE = process.env.STOCK_STATE || "stock-state.json";
 const SHARED_CACHE = process.env.SHARED_BAR_CACHE || "../.bar-cache";
 const TAG = `${LONGS ? "L" : ""}${SHORTS ? "S" : ""}${TRAILING ? "T" : ""}` || "?"; // log/SMS prefix
+// 2026-12-01 (rank 2): every signal row carries a hash of the code plus the
+// strategy knobs, so results from different program versions are never pooled.
+// Only ORB_/STOCK_/SCAN_ values are hashed — never API keys or other secrets.
+const CONFIG_HASH = (() => {
+  try {
+    const h = createHash("sha256");
+    for (const f of ["stockbot.js", "alpaca.js", "strategy.js", "regime-gate.js"]) {
+      try { h.update(readFileSync(new URL(`./${f}`, import.meta.url))); } catch { h.update(`missing:${f}`); }
+    }
+    for (const k of Object.keys(process.env).filter((k) => /^(ORB_|STOCK_|SCAN_)/.test(k)).sort())
+      h.update(`${k}=${process.env[k]}\n`);
+    return h.digest("hex").slice(0, 12);
+  } catch {
+    return "unknown";
+  }
+})();
+const SIGNALLOG = process.env.STOCK_SIGNALLOG || "stock-signals.jsonl";
+// Append-only, one JSON object per line. A logging failure must never break a cycle.
+function logSignal(obj) {
+  try {
+    appendFileSync(SIGNALLOG, JSON.stringify({ bot: TAG, cfg: CONFIG_HASH, ...obj }) + "\n");
+  } catch (e) {
+    console.log(`  signal log write failed: ${e.message}`);
+  }
+}
+// MAE/MFE in R between entry and now, from the shared 5-min bars. Null when
+// unknown (carried positions, missing bars) — never guessed.
+async function excursionR(sym, e) {
+  try {
+    if (!e || !e.t || !(e.risk > 0) || !(e.qty > 0)) return { mfeR: null, maeR: null };
+    const perShare = e.risk / e.qty;
+    const n = et(Date.now());
+    const bars = (await sharedBars(sym, "5Min", new Date(Date.now() - 24 * 3600 * 1000).toISOString(), `${n.date}-${Math.floor(n.min / 5)}`))
+      .filter((b) => b.time >= e.t - 5 * 60 * 1000);
+    if (!bars.length) return { mfeR: null, maeR: null };
+    const hi = Math.max(...bars.map((b) => b.high));
+    const lo = Math.min(...bars.map((b) => b.low));
+    const fav = e.side === "short" ? e.entry - lo : hi - e.entry;
+    const adv = e.side === "short" ? hi - e.entry : e.entry - lo;
+    return { mfeR: +(fav / perShare).toFixed(3), maeR: +(adv / perShare).toFixed(3) };
+  } catch {
+    return { mfeR: null, maeR: null };
+  }
+}
+
+// Rule 201 status from IEX daily + intraday bars. IEX lows can only sit at or
+// above the consolidated low, so this under-detects — acceptable while log-only.
+async function ssrStatus(sym, bars, now) {
+  try {
+    const daily = await sharedBars(sym, "1Day", new Date(Date.now() - 10 * 86400 * 1000).toISOString(), now.date);
+    const done = daily.filter((b) => et(b.time).date < now.date);
+    if (done.length < 2) return { unknown: "too few daily bars" };
+    const prev = done[done.length - 1];
+    const prev2 = done[done.length - 2];
+    const todays = bars.filter((b) => {
+      const e = et(b.time);
+      return e.date === now.date && e.min >= OPEN;
+    });
+    const low = todays.length ? Math.min(...todays.map((b) => b.low)) : null;
+    return {
+      today: low != null && low <= prev.close * (1 - SSR_PCT),
+      carried: prev.low <= prev2.close * (1 - SSR_PCT),
+      low: low == null ? "?" : low.toFixed(2),
+      prevClose: prev.close.toFixed(2),
+    };
+  } catch (e) {
+    return { unknown: e.message };
+  }
+}
+
+// Per-symbol news gate (scores written by scan.js, -2..+2).
+// log  = print would-be vetoes only (default; measure first)
+// veto = actually block trades that fight the news
+// off  = ignore
+const NEWS_GATE = (process.env.ORB_NEWS_GATE || "log").toLowerCase();
+const NEWS_VETO = parseFloat(process.env.ORB_NEWS_VETO || "2"); // |score| needed
+const NEWS_REFRESH_MIN = parseFloat(process.env.ORB_NEWS_REFRESH_MIN || "15");
+const NEWS_CACHE = process.env.NEWS_CACHE || "../.news-cache";
 
 // Correlated clusters — so MAX_PER_SECTOR stops the bot from opening what looks
 // like N independent trades but is really one levered bet (e.g. SOXL+MRVL+INTC
@@ -192,6 +386,25 @@ const SECTOR = {
 };
 const sectorOf = (s) => SECTOR[s] || s;
 
+// Wider "beta cluster" (2026-11-30): semis, memory/storage, AI servers and the
+// leveraged/inverse Nasdaq + semis ETFs move together intraday even where
+// SECTOR above keeps them apart (SNDK, SMCI, SOXX, SOXL, NVDA, TQQQ = 7 of the 9
+// shorts on 11-24..30, one bet taken as seven). Used only by the same-direction
+// per-day cap below; it does not change MAX_PER_SECTOR.
+// TECS deliberately NOT listed: inverse ETF absent from INVERSE, so econDir would get its direction wrong.
+const BETA_CLUSTER = new Set([
+  "SOXL", "SOXS", "SOXX", "SMH", "NVDA", "NVDL", "NVD", "AMD", "MRVL", "INTC", "MU", "TSM", "AVGO",
+  "QCOM", "ARM", "SNDK", "WDC", "STX", "SMCI", "DELL", "TQQQ", "SQQQ", "QQQ", "QQQM", "TECL",
+]);
+const CLUSTER_MODE = (() => {
+  const m = (process.env.ORB_CLUSTER_MODE || "log").toLowerCase();
+  return m === "off" || m === "enforce" ? m : "log"; // anything else = log-only
+})();
+const CLUSTER_MAX = (() => {
+  const v = parseInt(process.env.ORB_CLUSTER_MAX_PER_DAY ?? "", 10);
+  return Number.isFinite(v) && v >= 1 ? v : 2;
+})();
+
 // Inverse / short-exposure ETFs: a LONG in these is economically a SHORT on the
 // underlying (and vice versa), so the regime filter and the per-sector direction
 // guard must use the ECONOMIC direction, not the order side. Long-vol products
@@ -206,6 +419,10 @@ const INVERSE = new Set([
 // a fall. side: "long"/"short" order side.
 const econDir = (sym, side) =>
   (side === "long" ? 1 : -1) * (INVERSE.has(sym) ? -1 : 1);
+// Never trade them at all unless ORB_SKIP_INVERSE=false. Broker fills
+// 2026-06-08..11-19: 38 intraday inverse-ETF trades across B and C, about
+// -$340 at PF ~0.5, plus the worst single stranded hold (SOXS short, -$282).
+const SKIP_INVERSE = !/^(0|false|no|off)$/i.test(process.env.ORB_SKIP_INVERSE || "true");
 
 const etFmt = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -228,10 +445,25 @@ function loadState() {
   try {
     return JSON.parse(readFileSync(STATE, "utf8"));
   } catch {
-    return { date: null, entered: {}, exited: {}, realizedPnl: 0 };
+    console.log(`  !! state file ${STATE} unreadable — trying ${STATE}.prev`);
+    try {
+      return JSON.parse(readFileSync(`${STATE}.prev`, "utf8"));
+    } catch {
+      return { date: null, entered: {}, exited: {}, realizedPnl: 0 };
+    }
   }
 }
-const saveState = (s) => writeFileSync(STATE, JSON.stringify(s, null, 2));
+// 2026-12-01: write-then-rename so a crash mid-write can't leave a torn file, and
+// keep the previous good copy. A corrupt state used to load as a fresh day,
+// resetting one-trade-per-symbol and the daily-loss kill switch.
+const saveState = (s) => {
+  const tmp = `${STATE}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s, null, 2));
+  if (existsSync(STATE)) {
+    try { copyFileSync(STATE, `${STATE}.prev`); } catch { /* best effort */ }
+  }
+  renameSync(tmp, STATE);
+};
 
 function logTrade(cols) {
   if (!existsSync(TRADELOG))
@@ -249,6 +481,16 @@ function readWatchlist(today) {
     .filter((c) => c[0] === today)
     .map((c) => c[1]);
   return [...new Set(syms)]; // dedupe in case the scanner ran more than once today
+}
+
+function readNewsScores(today) {
+  const m = {};
+  if (!existsSync(WATCHLIST)) return m;
+  for (const l of readFileSync(WATCHLIST, "utf8").trim().split("\n").slice(1)) {
+    const c = l.split(",");
+    if (c[0] === today && c[7] !== undefined && c[7] !== "") m[c[1]] = Number(c[7]);
+  }
+  return m; // later rows win if the scanner ran twice
 }
 
 // Average True Range over `n` of the supplied bars — used to size the trailing
@@ -280,8 +522,8 @@ function reasonFromFill(o, entry) {
 // Shared, cross-account bar cache keyed by the 5-min cycle, so every account
 // running in the same cycle reads identical data (market data is account-blind).
 // Write to a temp file + rename so a concurrent reader never sees a partial file.
-async function sharedBars(sym, tf, startISO, bucketKey) {
-  const f = `${SHARED_CACHE}/${sym}-${tf}-${bucketKey}.json`;
+async function sharedBars(sym, tf, startISO, bucketKey, opts = {}) {
+  const f = `${SHARED_CACHE}/${sym}-${tf}${opts.feed && opts.feed !== "iex" ? `-${opts.feed}` : ""}-${bucketKey}.json`;
   if (existsSync(f)) {
     try {
       return JSON.parse(readFileSync(f, "utf8"));
@@ -289,7 +531,7 @@ async function sharedBars(sym, tf, startISO, bucketKey) {
       /* fall through to a fresh fetch */
     }
   }
-  const bars = await recentBars(sym, tf, startISO);
+  const bars = await recentBars(sym, tf, startISO, opts);
   try {
     if (!existsSync(SHARED_CACHE)) mkdirSync(SHARED_CACHE, { recursive: true });
     const tmp = `${f}.${process.pid}.tmp`;
@@ -305,8 +547,19 @@ async function main() {
   const now = et(Date.now());
   const clock = await getClock();
   console.log(
-    `[${now.date} ${hhmm(now.min)} ET] ${TAG} market ${clock.is_open ? "OPEN" : "closed"} | shorts=${SHORTS} trailing=${TRAILING} regime=${REGIME} newsRegime=${NEWS_REGIME}`,
+    `[${now.date} ${hhmm(now.min)} ET] ${TAG} market ${clock.is_open ? "OPEN" : "closed"} | shorts=${SHORTS} trailing=${TRAILING} regime=${REGIME} newsRegime=${NEWS_REGIME} cfg=${CONFIG_HASH}`,
   );
+  // Effective EOD flatten minute for TODAY. Only computed while the market is
+  // open — next_close is then today's close. If the clock lacks next_close (or
+  // it is not today) we keep the fixed 15:50, so this can only move the flatten
+  // EARLIER, never later.
+  let flattenAt = FLATTEN;
+  if (clock.is_open && clock.next_close) {
+    const c = et(Date.parse(clock.next_close));
+    if (c.date === now.date && Number.isFinite(c.min)) flattenAt = Math.min(FLATTEN, c.min - FLATTEN_LEAD);
+  }
+  if (flattenAt !== FLATTEN)
+    console.log(`  early close today (${clock.next_close}) — EOD flatten at ${hhmm(flattenAt)} ET instead of ${hhmm(FLATTEN)}.`);
 
   let state = loadState();
   // Did the previous run happen in an EARLIER session? If so, anything still open
@@ -319,13 +572,35 @@ async function main() {
   state.exited ||= {};
   state.realizedPnl ||= 0;
   state.shortable ||= {}; // per-day cache of which symbols Alpaca will let us short
+  state.etb ||= {}; // per-day cache of easy_to_borrow (short hygiene)
   state.shortBlocked ||= false; // account-level "not allowed to short" latch (per day)
+  state.unpricedRisk ||= 0; // risk of exits we could not price (counted as full losses)
 
   const startISO = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const bucketKey = `${now.date}-${Math.floor(now.min / 5)}`; // one cache slot per 5-min cycle
 
   let positions = await getPositions();
   const posMap = Object.fromEntries(positions.map((p) => [p.symbol, p]));
+
+  // Carry positions from a prior session into today's state as entries, so the
+  // reconciliation loop below and flattenAll() can price and LOG their exits
+  // from broker fills. Before 2026-11-30 a stranded position had no entry
+  // record: its close was logged with a guessed P/L or not at all (C RIG, F NVDA
+  // and RIG on 11-30 never reached stock-trades.csv).
+  if (newSession) {
+    for (const p of positions) {
+      if (state.entered[p.symbol]) continue;
+      state.entered[p.symbol] = {
+        side: Number(p.qty) < 0 ? "short" : "long",
+        qty: Math.abs(Math.floor(Number(p.qty))),
+        entry: Number(p.avg_entry_price),
+        stop: null,
+        risk: 0,
+        carried: priorDate,
+        exitedQty: 0,
+      };
+    }
+  }
 
   // ── Detect broker-filled exits (full OR partial) on names we entered ──
   const afterISO = new Date(Date.now() - 12 * 3600 * 1000).toISOString();
@@ -357,16 +632,41 @@ async function main() {
       ? fills.reduce((s, o) => s + +o.filled_avg_price * Math.abs(+o.filled_qty), 0) / totalOut
       : null;
     const closedQty = expected - held; // shares that left the book since last run
-    const exitPx = vw ?? e.entry; // best available; entry → P/L 0 if no fill record
-    const reason = reasonFromFill(fills[0], e) + (held > 1e-9 ? "-partial" : "");
-    const pnl = isShort ? (e.entry - exitPx) * closedQty : (exitPx - e.entry) * closedQty;
+    // 2026-12-01 (rank 2): no exit fill found → do NOT book it at the entry price
+    // (21 exits were logged at $0.00 P/L that way). Retry the lookup for 3 cycles,
+    // then log it UNPRICED (empty Price, so the dashboard counts it as unclosed)
+    // and charge its full risk to the daily kill switch — fail closed.
+    if (vw == null) {
+      e.unpricedTries = (e.unpricedTries || 0) + 1;
+      if (e.unpricedTries < 3) {
+        console.log(`  ${sym}: ${closedQty}sh left the book but no exit fill found yet — retry ${e.unpricedTries}/3 next cycle.`);
+        continue;
+      }
+    }
+    const reason = reasonFromFill(fills[0], e) + (held > 1e-9 ? "-partial" : "") + (vw == null ? "-unpriced" : "");
+    const pnl = vw == null ? null : isShort ? (e.entry - vw) * closedQty : (vw - e.entry) * closedQty;
+    const exitOrderId = fills[0]?.id || "";
+    const riskPart = e.qty > 0 ? (e.risk || 0) * (closedQty / e.qty) : 0;
 
     e.exitedQty = (e.exitedQty || 0) + closedQty;
     if (held <= 1e-9) state.exited[sym] = true;
-    state.realizedPnl += pnl;
-    logTrade([now.date, hhmm(now.min), sym, e.side, "EXIT", closedQty, exitPx.toFixed(2), "", reason, ""]);
-    console.log(`  EXIT ${sym} (${e.side}/${reason}) ${closedQty}sh @ ${exitPx.toFixed(2)} P/L $${pnl.toFixed(2)} | day $${state.realizedPnl.toFixed(2)}`);
-    await sendSms(`PAPER ${TAG} EXIT ${sym} ${reason} @ $${exitPx.toFixed(2)} P/L $${pnl.toFixed(2)}`);
+    if (pnl == null) {
+      state.unpricedRisk = (state.unpricedRisk || 0) + riskPart;
+      logTrade([now.date, hhmm(now.min), sym, e.side, "EXIT", closedQty, "", "", reason, exitOrderId]);
+      console.log(`  !! EXIT ${sym} (${e.side}/${reason}) ${closedQty}sh UNPRICED — charging $${riskPart.toFixed(2)} risk to the daily limit.`);
+      await sendSms(`PAPER ${TAG} EXIT ${sym} ${reason} — no fill record, P/L unknown; check the broker.`);
+    } else {
+      state.realizedPnl += pnl;
+      logTrade([now.date, hhmm(now.min), sym, e.side, "EXIT", closedQty, vw.toFixed(2), "", reason, exitOrderId]);
+      console.log(`  EXIT ${sym} (${e.side}/${reason}) ${closedQty}sh @ ${vw.toFixed(2)} P/L $${pnl.toFixed(2)} | day $${state.realizedPnl.toFixed(2)}`);
+      await sendSms(`PAPER ${TAG} EXIT ${sym} ${reason} @ $${vw.toFixed(2)} P/L $${pnl.toFixed(2)}`);
+    }
+    const ex = await excursionR(sym, e);
+    logSignal({
+      ev: "exit", date: now.date, time: hhmm(now.min), sym, side: e.side, qty: closedQty,
+      fill: vw, pnl: pnl == null ? null : +pnl.toFixed(2), r: pnl != null && riskPart > 0 ? +(pnl / riskPart).toFixed(3) : null,
+      reason, unpriced: pnl == null, carried: e.carried || null, orderId: exitOrderId, ...ex,
+    });
   }
 
   // ── End-of-day flatten: cancel resting orders, WAIT for them to clear, close ──
@@ -377,9 +677,31 @@ async function main() {
   // Verify the close order actually FILLS before logging / marking exited — a
   // market close fired after the bell doesn't fill until the next session, and
   // logging it anyway produces phantom exits while the position quietly lingers.
-  if (now.min >= FLATTEN) {
+  // 2026-12-01 (report rank 1): this guard now runs BEFORE the EOD branch. It used
+  // to run after it, so after a missed early-close flatten the bot fired market
+  // closes at 15:50 on a closed market. Closes can't fill now: protect and
+  // escalate instead, and the next session's stranded sweep closes them.
+  if (!clock.is_open) {
+    const held = positions.filter((p) => Math.abs(Number(p.qty)) > 0);
+    if (held.length) {
+      const syms = held.map((p) => p.symbol);
+      console.log(`  market closed with ${held.length} open position(s): ${syms.join(", ")} — can't flatten now; next session's stranded sweep will close them.`);
+      await protectStuck(syms, held, now);
+      if (!state.closedAlerted) {
+        state.closedAlerted = true; // one alert per day, not one every 5 minutes
+        await sendSms(`PAPER ${TAG} MARKET CLOSED WITH OPEN POSITIONS: ${syms.join(", ")} — exit legs are ${EXIT_TIF.toUpperCase()}; will sweep at next open.`);
+      }
+    } else {
+      console.log("  market closed — nothing to do.");
+    }
+    saveState(state);
+    return;
+  }
+
+  if (now.min >= flattenAt) {
     const stuck = await flattenAll(positions, state, now, "eod-flatten");
     if (stuck.length) {
+      await protectStuck(stuck, positions, now);
       // An unflattened position is the most expensive failure this bot has. A
       // stranded SMCI short (2026-06-16 -> 06-22, held over a weekend because the
       // close never confirmed and nothing escalated) lost $355.67 — more than
@@ -393,28 +715,29 @@ async function main() {
     return;
   }
 
-  if (!clock.is_open) {
-    console.log("  market closed — nothing to do.");
-    saveState(state);
-    return;
-  }
-
   // ── Stranded-position sweep ──
   // Anything still open on the FIRST cycle of a new session means a previous EOD
   // flatten never completed. The old code only re-tried at 15:50, so a miss sat
   // on the book for a whole extra day (or across a weekend, which is how the
   // SMCI short turned into a -$356 loss). Close it on the first cycle that can
   // actually fill, before considering any new entries.
-  if (newSession && positions.length) {
-    console.log(`  STRANDED from ${priorDate}: ${positions.map((p) => `${p.symbol}(${p.qty})`).join(", ")} — closing now.`);
-    const stuck = await flattenAll(positions, state, now, "stranded-flatten");
+  // 2026-11-30: the 09:30 sweep failed once and nothing retried until 15:50 (~6h open), so now EVERY cycle retries any carried position still open.
+  const carriedOpen = positions.filter((p) => state.entered[p.symbol]?.carried && !state.exited[p.symbol]);
+  if (carriedOpen.length) {
+    const from = state.entered[carriedOpen[0].symbol].carried;
+    console.log(`  STRANDED from ${from}: ${carriedOpen.map((p) => `${p.symbol}(${p.qty})`).join(", ")} — closing now.`);
+    const stuck = await flattenAll(carriedOpen, state, now, "stranded-flatten");
     if (stuck.length) {
-      const msg = `PAPER ${TAG} STILL STRANDED after retry: ${stuck.join(", ")} — manual "node flatten.js" needed.`;
+      await protectStuck(stuck, carriedOpen, now);
+      const msg = `PAPER ${TAG} STILL STRANDED after retry: ${stuck.join(", ")} — will retry every cycle; manual "node flatten.js" if this persists.`;
       console.log(`  !! ${msg}`);
-      await sendSms(msg);
+      if (!state.strandAlerted) {
+        state.strandAlerted = true; // one alert per day, not one every 5 minutes
+        await sendSms(msg);
+      }
     }
-    for (const p of positions) if (!stuck.includes(p.symbol)) delete posMap[p.symbol];
-    positions = positions.filter((p) => stuck.includes(p.symbol)); // keep caps honest
+    for (const p of carriedOpen) if (!stuck.includes(p.symbol)) delete posMap[p.symbol];
+    positions = positions.filter((p) => !carriedOpen.some((c) => c.symbol === p.symbol) || stuck.includes(p.symbol)); // keep caps honest
   }
 
   const watchlist = readWatchlist(now.date);
@@ -424,16 +747,18 @@ async function main() {
     return;           // above, and any P/L booked by the stranded sweep.
   }
   console.log(`  watchlist: ${watchlist.join(", ")}`);
+  const news = NEWS_GATE === "off" ? {} : readNewsScores(now.date);
 
   // ── Look for new ORB entries ──
-  if (now.min < OPEN + OR_MIN || now.min > LAST_ENTRY) {
+  if (now.min < OPEN + OR_MIN || now.min > LAST_ENTRY || now.min >= flattenAt) {
     saveState(state);
     return; // outside the entry window (before OR done / after last-entry cutoff)
   }
 
   // Daily loss kill-switch — stop opening risk once we're down MAX_DAILY_LOSS.
-  if (state.realizedPnl <= -MAX_DAILY_LOSS) {
-    console.log(`  daily loss limit hit (realized $${state.realizedPnl.toFixed(2)} ≤ −$${MAX_DAILY_LOSS}) — no new entries.`);
+  const lossToDate = state.realizedPnl - (state.unpricedRisk || 0); // unpriced exits count as full losses (fail closed)
+  if (lossToDate <= -MAX_DAILY_LOSS) {
+    console.log(`  daily loss limit hit (realized $${state.realizedPnl.toFixed(2)}, unpriced risk $${(state.unpricedRisk || 0).toFixed(2)} ≤ −$${MAX_DAILY_LOSS}) — no new entries.`);
     saveState(state);
     return;
   }
@@ -452,11 +777,12 @@ async function main() {
   // we do not know the denominator, so we don't guess and we don't fall back to
   // the fixed cap alone — no new entries this cycle. Exits, reconciliation and
   // the EOD flatten all ran above and are unaffected.
+  let acct = null;
   let notionalCap = MAX_NOTIONAL;
   if (MAX_NOTIONAL_PCT > 0) {
     let equity = null;
     try {
-      const acct = await getAccount();
+      acct = await getAccount();
       equity = Number(acct.equity ?? acct.portfolio_value ?? acct.last_equity);
     } catch (e) {
       console.log(`  account lookup failed (${e.message}) — can't size vs equity, no new entries.`);
@@ -476,8 +802,26 @@ async function main() {
     );
   }
 
+  // 2026-12-01 (rank 5): the realized-only kill switch can't see open risk —
+  // four $50 positions already exceed a $150 limit. Committed loss = the worse of
+  // (realized − unpriced) and the broker's realized-ish day P/L (equity −
+  // last_equity − open unrealized), minus the risk still open to stops. Each new
+  // trade's risk is checked against it below (ORB_RISK_GUARDS, log-only default).
+  let committed = state.realizedPnl - (state.unpricedRisk || 0);
+  if (acct) {
+    const unreal = positions.reduce((s, p) => s + Number(p.unrealized_intraday_pl || 0), 0);
+    const brokerRealized = Number(acct.equity) - Number(acct.last_equity) - unreal;
+    if (Number.isFinite(brokerRealized)) committed = Math.min(committed, brokerRealized);
+  }
+  for (const [s, e] of Object.entries(state.entered)) {
+    if (state.exited[s] || !(e.qty > 0)) continue;
+    committed -= ((e.risk || 0) * Math.max(0, e.qty - (e.exitedQty || 0))) / e.qty;
+  }
+  let addedRisk = 0;
+
   // Market regime — only trade WITH the tape (longs need SPY≥VWAP, shorts ≤VWAP).
   let regime = null;
+  let shadow = null;
   if (REGIME) {
     try {
       const spy = await sharedBars(REGIME_SYM, "5Min", startISO, bucketKey);
@@ -496,6 +840,20 @@ async function main() {
             : dev >= 0
               ? "bull"
               : "bear";
+        // Shadow calls for the last CONFIRM_CYCLES bars, newest first. VWAP is
+        // recomputed on the bars up to each one (sessionVWAP is session-aware).
+        const calls = [];
+        for (let i = 0; i < CONFIRM_CYCLES; i++) {
+          // (2026-11-30) i >= spy.length would make the slice end negative and wrap to the wrong bars.
+          if (i >= spy.length) { calls.push("unknown"); continue; }
+          const sub = spy.slice(0, spy.length - i);
+          const v = sub.length ? sessionVWAP(sub) : null;
+          const p = sub.length ? sub[sub.length - 1].close : null;
+          if (!v || !p) { calls.push("unknown"); continue; }
+          const d = (p - v) / v;
+          calls.push(Math.abs(d) <= SHADOW_BAND ? "neutral" : d >= 0 ? "bull" : "bear");
+        }
+        shadow = calls;
       }
       console.log(
         `  regime ${REGIME_SYM} ${px ? px.toFixed(2) : "?"} vs VWAP ${vwap ? vwap.toFixed(2) : "?"}` +
@@ -532,6 +890,7 @@ async function main() {
 
   for (const sym of watchlist) {
     if (state.entered[sym] || posMap[sym]) continue; // one trade per symbol per day
+    if (SKIP_INVERSE && INVERSE.has(sym)) continue; // see SKIP_INVERSE
     if (live >= MAX_POSITIONS) {
       console.log(`  max positions (${MAX_POSITIONS}) reached — no more entries.`);
       break;
@@ -548,9 +907,37 @@ async function main() {
         return e.date === now.date && e.min >= OPEN && e.min < OPEN + OR_MIN;
       });
       if (!orBars.length || !bars.length) continue;
-      const orHigh = Math.max(...orBars.map((b) => b.high));
-      const orLow = Math.min(...orBars.map((b) => b.low));
+      let orHigh = Math.max(...orBars.map((b) => b.high));
+      let orLow = Math.min(...orBars.map((b) => b.low));
       const price = bars[bars.length - 1].close;
+      if (LEVELS_FEED !== "iex" && now.min >= OPEN + OR_MIN + 16) {
+        try {
+          const sip = await sharedBars(sym, "5Min", startISO, bucketKey, {
+            feed: "sip",
+            endISO: new Date(Date.now() - 16 * 60 * 1000).toISOString(),
+          });
+          const sipOr = sip.filter((b) => {
+            const e = et(b.time);
+            return e.date === now.date && e.min >= OPEN && e.min < OPEN + OR_MIN;
+          });
+          if (sipOr.length >= Math.ceil(OR_MIN / 5)) {
+            const sH = Math.max(...sipOr.map((b) => b.high));
+            const sL = Math.min(...sipOr.map((b) => b.low));
+            const trigIex = price < orLow ? "short" : price > orHigh ? "long" : "none";
+            const trigSip = price < sL ? "short" : price > sH ? "long" : "none";
+            if (Math.abs(sH - orHigh) >= 0.01 || Math.abs(sL - orLow) >= 0.01 || trigIex !== trigSip)
+              console.log(`  ${sym}: LEVELS iex ${orLow.toFixed(2)}–${orHigh.toFixed(2)} vs sip ${sL.toFixed(2)}–${sH.toFixed(2)} | trigger iex=${trigIex} sip=${trigSip}${LEVELS_FEED === "sip" ? " — trading SIP levels." : " — log only, trading IEX."}`);
+            if (LEVELS_FEED === "sip") {
+              orHigh = sH;
+              orLow = sL;
+            }
+          } else if (LEVELS_FEED === "sip") {
+            console.log(`  ${sym}: SIP opening range incomplete (${sipOr.length} bars) — using IEX levels.`);
+          }
+        } catch (e) {
+          console.log(`  ${sym}: SIP levels unavailable (${e.message}) — using IEX levels.`);
+        }
+      }
 
       // Direction: long on break above OR high, short on break below OR low —
       // but only if its ECONOMIC direction agrees with the market regime. For an
@@ -582,6 +969,41 @@ async function main() {
         continue;
       }
 
+      // Shadow gate: would a decisive, confirmed tape reading have allowed this?
+      if (shadow) {
+        const need = econDir(sym, side) > 0 ? "bull" : "bear";
+        if (!shadow.every((c) => c === need)) {
+          console.log(`  ${sym}: SHADOW gate would block ${side} (needs ${CONFIRM_CYCLES}x ${need} beyond ±${(SHADOW_BAND * 100).toFixed(2)}%; last bars newest-first: ${shadow.join(",")})${CONFIRM_ENFORCE ? " — blocked." : " — log only, trading anyway."}`);
+          if (CONFIRM_ENFORCE) continue;
+        }
+      }
+
+      // Beta-cluster cap: same ECONOMIC direction, per day, across today's entries
+      // (carried positions from earlier sessions are not today's bets).
+      if (CLUSTER_MODE !== "off" && BETA_CLUSTER.has(sym)) {
+        const myDir = econDir(sym, side);
+        const same = Object.entries(state.entered).filter(
+          ([s, e]) => !e.carried && BETA_CLUSTER.has(s) && econDir(s, e.side) === myDir,
+        ).length;
+        if (same >= CLUSTER_MAX) {
+          console.log(`  ${sym}: CLUSTER cap would block ${side} (${same} same-direction beta-cluster entries today, max ${CLUSTER_MAX})${CLUSTER_MODE === "enforce" ? " — blocked." : " — log only, trading anyway."}`);
+          if (CLUSTER_MODE === "enforce") continue;
+        }
+      }
+
+      if (NEWS_GATE !== "off") {
+        // Intraday: re-check headlines at signal time (cached, shared by accounts).
+        const live = await liveNewsScore(sym, now.date, {
+          cacheDir: NEWS_CACHE, maxAgeMin: NEWS_REFRESH_MIN, fallback: news[sym] ?? 0,
+        });
+        const ns = live.score;
+        if (econDir(sym, side) * ns <= -NEWS_VETO) {
+          const tag = `${sym}: ${side} break fights news (score ${ns > 0 ? "+" : ""}${ns}: ${live.why})`;
+          if (NEWS_GATE === "veto") { console.log(`  ${tag} — vetoed.`); continue; }
+          console.log(`  ${tag} — would veto (ORB_NEWS_GATE=log, trading anyway).`);
+        }
+      }
+
       // Never open a position that economically opposes what we already hold in
       // this sector — that's a hedged decay pair, not a second independent bet.
       const econ = econDir(sym, side);
@@ -603,6 +1025,7 @@ async function main() {
           try {
             const a = await getAsset(sym);
             state.shortable[sym] = !!(a.shortable && a.tradable);
+            state.etb[sym] = !!a.easy_to_borrow;
           } catch {
             state.shortable[sym] = false; // unknown → don't keep hammering a doomed order
           }
@@ -610,6 +1033,22 @@ async function main() {
         if (!state.shortable[sym]) {
           console.log(`  ${sym}: not shortable — skip.`);
           continue;
+        }
+        // 2026-12-01: short hygiene, see reports/ORB win rate and loss control.md (rank 3).
+        // Live trading would need a locate for hard-to-borrow names and may not fill
+        // shorts under Rule 201, so flag those here; log-only by default.
+        if (SHORT_HYGIENE !== "off") {
+          const flags = [];
+          if (state.etb[sym] === false) flags.push("not easy_to_borrow (live needs a locate + borrow fee)");
+          else if (state.etb[sym] === undefined) flags.push("borrow status unknown");
+          const ssr = await ssrStatus(sym, bars, now);
+          if (ssr.unknown) flags.push(`SSR status unknown (${ssr.unknown})`);
+          if (ssr.today) flags.push(`SSR today (low ${ssr.low} is ≥${(SSR_PCT * 100).toFixed(0)}% below prior close ${ssr.prevClose})`);
+          if (ssr.carried) flags.push(`SSR carried over from yesterday's ≥${(SSR_PCT * 100).toFixed(0)}% drop`);
+          if (flags.length) {
+            console.log(`  ${sym}: SHORT HYGIENE ${flags.join("; ")}${SHORT_HYGIENE === "enforce" ? " — skip." : " — log only, trading anyway."}`);
+            if (SHORT_HYGIENE === "enforce") continue;
+          }
         }
       }
 
@@ -644,10 +1083,34 @@ async function main() {
 
       // If the notional cap shrank risk well below target, the trade isn't a fair
       // representative of the strategy (its P/L is dwarfed) — skip for comparability.
+      // 2026-12-01 (rank 5): qty floors at 1, so when one share's stop distance is
+      // bigger than the budget the trade risks more than STOCK_RISK_USD.
+      if (RISK_GUARDS !== "off" && qty === 1 && protectPerShare > MAX_RISK_MULT * RISK_USD) {
+        console.log(`  ${sym}: 1sh risks $${protectPerShare.toFixed(2)} > ${MAX_RISK_MULT}×$${RISK_USD}${RISK_GUARDS === "enforce" ? " — skip." : " — RISK GUARD log only, trading anyway."}`);
+        if (RISK_GUARDS === "enforce") continue;
+      }
       let dollarRisk = protectPerShare * qty;
       if (dollarRisk < RISK_USD * MIN_RISK_FRAC) {
         console.log(`  ${sym}: notional cap shrinks risk to $${dollarRisk.toFixed(0)} (< ${(MIN_RISK_FRAC * 100).toFixed(0)}% of $${RISK_USD}) — skip.`);
         continue;
+      }
+
+      // 2026-12-01 (rank 5): block a trade that would push committed loss past the
+      // daily limit (see the budget above). Log-only unless ORB_RISK_GUARDS=enforce.
+      if (RISK_GUARDS !== "off" && committed - addedRisk - dollarRisk <= -MAX_DAILY_LOSS) {
+        console.log(`  ${sym}: RISK BUDGET — committed $${(committed - addedRisk).toFixed(2)} − this trade's $${dollarRisk.toFixed(0)} would breach −$${MAX_DAILY_LOSS}${RISK_GUARDS === "enforce" ? " — skip." : " — log only, trading anyway."}`);
+        if (RISK_GUARDS === "enforce") continue;
+      }
+
+      // 2026-12-02: ORB_FIRST_ENTRY, log-only by default. The last gate before the order.
+      let firstEntryGate = null;
+      if (FIRST_ENTRY !== null && FIRST_ENTRY_MODE !== "off" && now.min < FIRST_ENTRY) {
+        if (FIRST_ENTRY_MODE === "enforce") {
+          console.log(`  skip ${sym} ${side}: before ORB_FIRST_ENTRY ${hhmm(FIRST_ENTRY)}`);
+          continue;
+        }
+        firstEntryGate = "would-skip";
+        console.log(`  would skip ${sym} ${side}: before ORB_FIRST_ENTRY ${hhmm(FIRST_ENTRY)} (mode=log), trading anyway`);
       }
 
       let entry = price;
@@ -661,12 +1124,18 @@ async function main() {
         const entrySide = side === "long" ? "buy" : "sell";
         const exitSide = side === "long" ? "sell" : "buy";
         const entryKey = coid("orb", now.date, sym, "entry");
-        const res = await submitGuarded(placeMarket, { symbol: sym, qty, side: entrySide }, entryKey);
+        // 2026-12-01 (rank 5): the entry carries its own stop leg (OTO), so the
+        // position is never naked while we wait for the fill and arm the trail. The
+        // trail used to go out up to ~15s after the fill, and a failed submit left
+        // an unprotected, unrecorded position until 15:50.
+        const otoStop = side === "long" ? price - trailDist : price + trailDist;
+        const res = await submitGuarded(placeOtoEntry, { symbol: sym, qty, side: entrySide, stopPrice: otoStop, tif: EXIT_TIF }, entryKey);
         if (res.duplicate) {
           await noteDuplicate(state, sym, entryKey);
           continue;
         }
         const eo = res.order;
+        orderId = eo.id; // b's ENTRY rows used to have an empty OrderID
         const filled = await waitFill(eo.id);
         // Protect the POSITION, not this order. filled_qty is a snapshot and a
         // late-completing fill leaves the difference resting with no stop — see
@@ -687,15 +1156,41 @@ async function main() {
         dollarRisk = trail * qty;
         // Guarded too: on 2026-07-28 the twin instances each armed their own
         // trailing stop 21ms apart, so a single exit fired two stop orders.
-        const trailRes = await submitGuarded(
-          placeTrailingStop,
-          { symbol: sym, qty, side: exitSide, trailPrice: trail },
-          coid("orb", now.date, sym, "trail"),
-        );
-        if (trailRes.duplicate) {
-          console.log(`  ${sym}: trailing stop already armed under this id — leaving the existing one in place.`);
+        // Swap the OTO stop leg for the trailing stop: cancel the leg (its shares
+        // are held_for_orders), then arm the trail. If the trail is refused, put a
+        // plain GTC stop back at the OTO level and alert — never leave it naked.
+        try {
+          const parent = await getOrderNested(eo.id);
+          const leg = (parent.legs || []).find((l) => l.status !== "filled" && !ORDER_DEAD.test(l.status || ""));
+          if (leg) {
+            await cancelOrder(leg.id);
+            await waitOrdersCleared([sym]);
+          }
+        } catch (e) {
+          console.log(`  ${sym}: could not cancel the OTO stop leg (${e.message}) — the leg still protects the position.`);
         }
-        state.entered[sym] = { side, qty, entry, stop, risk: dollarRisk, trail: true, exitedQty: 0 };
+        try {
+          const trailRes = await submitGuarded(
+            placeTrailingStop,
+            { symbol: sym, qty, side: exitSide, trailPrice: trail, tif: EXIT_TIF },
+            coid("orb", now.date, sym, "trail"),
+          );
+          if (trailRes.duplicate) {
+            console.log(`  ${sym}: trailing stop already armed under this id — leaving the existing one in place.`);
+          }
+        } catch (e) {
+          const m1 = `PAPER ${TAG} ${sym}: trailing stop REFUSED (${e.message}) — placing a plain GTC stop @ ${otoStop.toFixed(2)}.`;
+          console.log(`  !! ${m1}`);
+          await sendSms(m1);
+          try {
+            await submitGuarded(placeStopOrder, { symbol: sym, qty, side: exitSide, stopPrice: otoStop }, coid("orb", now.date, sym, "fallbackstop"));
+          } catch (e2) {
+            const m2 = `PAPER ${TAG} ${sym}: fallback stop ALSO refused (${e2.message}) — position may be UNPROTECTED, check the broker.`;
+            console.log(`  !! ${m2}`);
+            await sendSms(m2);
+          }
+        }
+        state.entered[sym] = { side, qty, entry, stop, risk: dollarRisk, trail: true, exitedQty: 0, t: Date.now(), signal: price, trailDist: trail };
         tgtStr = `trail${trail.toFixed(2)}`;
       } else {
         // Cap the take-profit at a distance the name actually travels. A flat R
@@ -731,7 +1226,7 @@ async function main() {
         target = side === "long" ? entry + tgtDist : entry - tgtDist;
         const place = side === "long" ? placeBracketBuy : placeBracketSell;
         const entryKey = coid("orb", now.date, sym, "entry");
-        const res = await submitGuarded(place, { symbol: sym, qty, takeProfit: target, stopLoss: stop }, entryKey);
+        const res = await submitGuarded(place, { symbol: sym, qty, takeProfit: target, stopLoss: stop, tif: EXIT_TIF }, entryKey);
         if (res.duplicate) {
           await noteDuplicate(state, sym, entryKey);
           continue;
@@ -750,11 +1245,12 @@ async function main() {
           qty = (await heldQty(sym)) || Math.floor(Math.abs(+filled.filled_qty)) || qty;
           dollarRisk = riskPerShare * qty;
         }
-        state.entered[sym] = { side, qty, entry, stop, target, risk: dollarRisk, exitedQty: 0 };
+        state.entered[sym] = { side, qty, entry, stop, target, risk: dollarRisk, exitedQty: 0, t: Date.now(), signal: price };
         tgtStr = `tgt${target.toFixed(2)}`;
       }
 
       live++;
+      addedRisk += dollarRisk;
       secCnt[sec] = (secCnt[sec] || 0) + 1;
       secDir[sec] ||= econ;
       logTrade([
@@ -762,6 +1258,12 @@ async function main() {
         (qty * entry).toFixed(2), `ORB ${side} stop${stop.toFixed(2)} ${tgtStr}`,
         orderId,
       ]);
+      logSignal({
+        ev: "entry", date: now.date, time: hhmm(now.min), sym, side,
+        signal: price, fill: entry, stop, target, trail: state.entered[sym].trailDist ?? null,
+        qty, riskUsd: +dollarRisk.toFixed(2), orderId,
+        ...(firstEntryGate ? { firstEntryGate } : {}),
+      });
       console.log(
         `  ENTER ${side} ${sym} ${qty}sh @ ${entry.toFixed(2)} | stop ${stop.toFixed(2)} ${tgtStr} | risk $${dollarRisk.toFixed(0)} | sec ${sec}`,
       );
@@ -796,10 +1298,14 @@ async function main() {
 async function flattenAll(positions, state, now, reason) {
   const stuck = [];
   if (!positions.length) return stuck;
-  await cancelAllOrders().catch(() => {});
-  await waitOrdersCleared(); // block until held_for_orders shares are released
+  // Per-symbol, not account-wide (2026-11-30) — see cancelSymbolOrders().
+  // 2026-12-01 (report rank 1): cancel and close ONE symbol at a time. Cancelling
+  // every symbol's legs first meant a failed close left all the others without
+  // stops; now a failure strips at most that one symbol's legs.
   for (const p of positions) {
     try {
+      await cancelSymbolOrders(p.symbol);
+      await waitOrdersCleared([p.symbol]); // block until held_for_orders shares are released
       const filled = await closePositionConfirmed(p.symbol);
       if (!filled || filled.status !== "filled") {
         // No phantom row, no exited flag — an unconfirmed close is NOT an exit.
@@ -819,18 +1325,30 @@ async function flattenAll(positions, state, now, reason) {
       if (e) e.exitedQty = (e.exitedQty || 0) + qty;
       state.exited[p.symbol] = true;
       state.realizedPnl += pnl;
-      logTrade([now.date, hhmm(now.min), p.symbol, side, "EXIT", qty, exitPx.toFixed(2), "", reason, ""]);
+      logTrade([now.date, hhmm(now.min), p.symbol, side, "EXIT", qty, exitPx.toFixed(2), "", reason, filled.id || ""]);
       console.log(`  ${reason} ${p.symbol} ${qty}sh @ ${exitPx.toFixed(2)} P/L $${pnl.toFixed(2)} | day $${state.realizedPnl.toFixed(2)}`);
       await sendSms(`PAPER ${TAG} EXIT ${p.symbol} ${reason} @ $${exitPx.toFixed(2)} P/L $${pnl.toFixed(2)}`);
+      const ex = await excursionR(p.symbol, e);
+      const riskPart = e && e.qty > 0 ? (e.risk || 0) * (qty / e.qty) : 0;
+      logSignal({
+        ev: "exit", date: now.date, time: hhmm(now.min), sym: p.symbol, side, qty,
+        fill: exitPx, pnl: +pnl.toFixed(2), r: riskPart > 0 ? +(pnl / riskPart).toFixed(3) : null,
+        reason, unpriced: false, carried: e?.carried || null, orderId: filled.id || "", ...ex,
+      });
     } catch (err) {
       // "position not found" is the one failure that is actually a success:
       // the position is gone, which is the whole point of flattening. It shows
       // up when something else closed it first — a resting bracket leg, or (on
       // 2026-07-28) the twin instance racing us. Reporting that as
       // "FLATTEN FAILED" cried wolf on an account that was already flat.
+      // 2026-11-30: with an entry record we no longer mark it exited here — that hid the fill from the reconciliation loop, so the exit never reached the CSV.
       if (/position not found|40410000|\b404\b/i.test(err.message || "")) {
-        console.log(`  ${reason} ${p.symbol}: already closed by another exit — nothing to flatten.`);
-        state.exited[p.symbol] = true;
+        if (state.entered[p.symbol]) {
+          console.log(`  ${reason} ${p.symbol}: already closed by another exit — next cycle logs it from the broker fill.`);
+        } else {
+          console.log(`  ${reason} ${p.symbol}: already closed by another exit — nothing to flatten.`);
+          state.exited[p.symbol] = true;
+        }
         continue;
       }
       console.log(`  ${reason} ${p.symbol} failed: ${err.message}`);
@@ -838,6 +1356,34 @@ async function flattenAll(positions, state, now, reason) {
     }
   }
   return stuck;
+}
+
+// Place (or, in log mode, describe) a GTC protective stop for positions the bot
+// could not close — see PROTECT_STOP. Never throws.
+async function protectStuck(stuck, positions, now) {
+  if (PROTECT_STOP === "off") return;
+  for (const sym of stuck) {
+    const p = positions.find((x) => x.symbol === sym);
+    if (!p) continue;
+    const isShort = Number(p.qty) < 0;
+    const qty = Math.abs(Math.floor(Number(p.qty)));
+    const ref = Number(p.current_price) || Number(p.avg_entry_price);
+    if (!qty || !(ref > 0)) continue;
+    const stopPrice = isShort ? ref * (1 + PROTECT_STOP_PCT) : ref * (1 - PROTECT_STOP_PCT);
+    const side = isShort ? "buy" : "sell";
+    if (PROTECT_STOP !== "on") {
+      console.log(`  PROTECT (log only): would place GTC ${side} stop ${sym} ${qty}sh @ ${stopPrice.toFixed(2)}.`);
+      continue;
+    }
+    try {
+      const res = await submitGuarded(placeStopOrder, { symbol: sym, qty, side, stopPrice }, coid("orb", now.date, sym, "protect"));
+      console.log(res.duplicate
+        ? `  PROTECT ${sym}: a protective stop is already live under this id.`
+        : `  PROTECT ${sym}: GTC ${side} stop ${qty}sh @ ${stopPrice.toFixed(2)} placed.`);
+    } catch (e) {
+      console.log(`  PROTECT ${sym} failed: ${e.message}`);
+    }
+  }
 }
 
 // Poll an order until it fills (paper market orders fill ~instantly).
@@ -881,12 +1427,26 @@ async function heldQty(sym) {
   }
 }
 
+// Cancel the open orders of ONE symbol (optionally sparing one id — our own
+// working close). Replaces account-wide cancelAllOrders() in the close paths
+// (2026-11-30): flattening a carried position must not strip the bracket or
+// trailing legs protecting today's other positions.
+async function cancelSymbolOrders(symbol, keepId = null) {
+  const open = await getOrders(`?status=open&symbols=${encodeURIComponent(symbol)}`).catch(() => null);
+  if (!Array.isArray(open)) return;
+  for (const o of open) {
+    if (o.id === keepId) continue;
+    await cancelOrder(o.id).catch((e) => console.log(`  ${symbol}: cancel ${String(o.id).slice(0, 8)} failed: ${e.message}`));
+  }
+}
+
 // After cancelAllOrders(), the broker keeps reporting the orders as open for a
 // beat and the shares stay held_for_orders. Poll until there are no open orders
 // left (or we exhaust tries) so the following closePosition won't 403.
-async function waitOrdersCleared(tries = 10, ms = 500) {
+// 2026-11-30: pass the symbols being closed so the wait ignores other positions' legs.
+async function waitOrdersCleared(symbols = null, tries = 10, ms = 500) {
   for (let i = 0; i < tries; i++) {
-    const open = await getOrders("?status=open").catch(() => null);
+    const open = await getOrders(`?status=open${symbols && symbols.length ? `&symbols=${symbols.map(encodeURIComponent).join(",")}` : ""}`).catch(() => null);
     if (Array.isArray(open) && open.length === 0) return true;
     await new Promise((r) => setTimeout(r, ms));
   }
@@ -938,17 +1498,39 @@ async function noteDuplicate(state, sym, key, what = "entry") {
 // Close a position, tolerating the held_for_orders race: if the broker still
 // hasn't freed the shares, re-cancel, wait, and retry. Returns the FILLED close
 // order, or null if it never confirmed (caller then leaves it for the next run).
+// 2026-11-30: (a) a close order that is still working is WAITED ON, not
+// re-submitted; (b) on 403 we cancel only THIS symbol's other orders, never our
+// own pending close (the old cancelAllOrders() here is the leading suspect for
+// the 11-30 09:30 sweep, where both close orders ended "canceled"); (c) every
+// non-fill is logged instead of swallowed.
 async function closePositionConfirmed(symbol, tries = 6, ms = 700) {
+  let pending = null;
   for (let i = 0; i < tries; i++) {
     try {
-      const order = await closePosition(symbol);
-      const filled = order && order.id ? await waitFill(order.id).catch(() => null) : null;
-      if (filled && filled.status === "filled") return filled;
+      if (!pending) {
+        const order = await closePosition(symbol);
+        pending = order && order.id ? order.id : null;
+        if (!pending) console.log(`  ${symbol}: close request returned no order id.`);
+      }
+      if (pending) {
+        let o = null;
+        try {
+          o = await waitFill(pending);
+        } catch (e) {
+          // waitFill throws "entry canceled|rejected|expired" for a dead order.
+          console.log(`  ${symbol}: close order ${pending.slice(0, 8)} ${e.message}.`);
+          if (/\b(canceled|rejected|expired)\b/.test(e.message || "")) pending = null; // dead → re-submit next try
+        }
+        if (o && o.status === "filled") return o;
+        if (o && pending) console.log(`  ${symbol}: close order ${pending.slice(0, 8)} still ${o.status} — waiting, not re-submitting.`);
+      }
     } catch (e) {
       // 403 / held_for_orders means a resting order still locks the shares —
       // clear them and retry. Anything else is a real error: surface it.
       if (!/40310000|held_for_orders|\b403\b/.test(e.message)) throw e;
-      await cancelAllOrders().catch(() => {});
+      console.log(`  ${symbol}: close refused (${e.message}) — cancelling this symbol's other open orders.`);
+      await cancelSymbolOrders(symbol, pending);
+      await waitOrdersCleared([symbol]);
     }
     await new Promise((r) => setTimeout(r, ms));
   }

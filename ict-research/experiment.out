@@ -1,0 +1,64 @@
+days 474 2025-01-02 2026-11-20 split at 2025-12-12
+
+===== ALL 474 days
+1 PRIMARY (strict, 5-10 NQ)        n=  50 t/day=0.11 win%= 26.0 avgR=+0.002±0.25 totR(w)=   +0.6 maxDD(R)=   -7.9 PF=1.02 stop~8.3NQ
+2 grade A only (IFVG+PDA/sweep)    n=   2 t/day=0.00 win%=  0.0 avgR=-1.046±0.00 totR(w)=   -2.1 maxDD(R)=   -2.1 PF=0.00 stop~8.9NQ
+3 no quality gate (any CISD)       n= 138 t/day=0.29 win%= 23.2 avgR=-0.112±0.15 totR(w)=  -17.2 maxDD(R)=  -20.2 PF=0.84 stop~8.2NQ
+4 no daily-bias filter             n=  89 t/day=0.19 win%= 22.5 avgR=-0.142±0.18 totR(w)=  -11.0 maxDD(R)=  -18.7 PF=0.84 stop~8.4NQ
+5 W1 only (9:30-10:30)             n=   7 t/day=0.01 win%= 14.3 avgR=-0.472±0.54 totR(w)=   -3.3 maxDD(R)=   -6.3 PF=0.48 stop~8.6NQ
+6 DO filter sym                    n=  27 t/day=0.06 win%= 25.9 avgR=-0.002±0.34 totR(w)=   +0.5 maxDD(R)=   -9.3 PF=1.02 stop~8.2NQ
+7 DO filter literal                n=  19 t/day=0.04 win%= 15.8 avgR=-0.410±0.34 totR(w)=   -7.3 maxDD(R)=   -9.2 PF=0.55 stop~8.6NQ
+8 stops x3 (15-30 NQ)              n= 103 t/day=0.22 win%= 21.4 avgR=-0.186±0.16 totR(w)=  -18.6 maxDD(R)=  -36.6 PF=0.76 stop~21.7NQ
+9 stops x5 (25-50 NQ)              n= 111 t/day=0.23 win%= 17.1 avgR=-0.342±0.14 totR(w)=  -34.9 maxDD(R)=  -46.8 PF=0.61 stop~34.0NQ
+10 PRIMARY zero cost               n=  50 t/day=0.11 win%= 26.0 avgR=+0.040±0.25 totR(w)=   +2.5 maxDD(R)=   -7.5 PF=1.07 stop~8.3NQ
+11 stops x3 zero cost              n= 103 t/day=0.22 win%= 21.4 avgR=-0.171±0.16 totR(w)=  -17.1 maxDD(R)=  -35.5 PF=0.77 stop~21.7NQ
+12 stops x3 no bias gradeC         n= 480 t/day=1.01 win%= 25.2 avgR=-0.040±0.08 totR(w)=  -25.2 maxDD(R)=  -57.1 PF=0.92 stop~22.1NQ
+
+===== H1 (to 2025-12-12) 238 days
+1 PRIMARY (strict, 5-10 NQ)        n=  27 t/day=0.11 win%= 22.2 avgR=-0.152±0.32 totR(w)=   -3.6 maxDD(R)=   -7.9 PF=0.83 stop~8.0NQ
+2 grade A only (IFVG+PDA/sweep)    n=   1 t/day=0.00 win%=  0.0 avgR=-1.048±0.00 totR(w)=   -1.0 maxDD(R)=   -1.0 PF=0.00 stop~8.6NQ
+3 no quality gate (any CISD)       n=  87 t/day=0.37 win%= 24.1 avgR=-0.074±0.19 totR(w)=   -7.3 maxDD(R)=  -13.7 PF=0.89 stop~7.8NQ
+4 no daily-bias filter             n=  57 t/day=0.24 win%= 22.8 avgR=-0.129±0.23 totR(w)=   -5.7 maxDD(R)=  -13.5 PF=0.87 stop~8.4NQ
+5 W1 only (9:30-10:30)             n=   6 t/day=0.03 win%=  0.0 avgR=-1.050±0.00 totR(w)=   -6.3 maxDD(R)=   -6.3 PF=0.00 stop~8.6NQ
+6 DO filter sym                    n=  14 t/day=0.06 win%= 14.3 avgR=-0.474±0.38 totR(w)=   -6.1 maxDD(R)=   -6.1 PF=0.50 stop~7.9NQ
+7 DO filter literal                n=  13 t/day=0.05 win%= 15.4 avgR=-0.427±0.41 totR(w)=   -5.0 maxDD(R)=   -6.8 PF=0.54 stop~8.6NQ
+8 stops x3 (15-30 NQ)              n=  49 t/day=0.21 win%= 28.6 avgR=+0.075±0.25 totR(w)=   +4.2 maxDD(R)=  -15.3 PF=1.13 stop~21.7NQ
+9 stops x5 (25-50 NQ)              n=  43 t/day=0.18 win%= 25.6 avgR=-0.028±0.26 totR(w)=   -0.2 maxDD(R)=   -9.1 PF=0.99 stop~32.3NQ
+10 PRIMARY zero cost               n=  27 t/day=0.11 win%= 22.2 avgR=-0.111±0.32 totR(w)=   -2.5 maxDD(R)=   -7.5 PF=0.88 stop~8.0NQ
+11 stops x3 zero cost              n=  49 t/day=0.21 win%= 28.6 avgR=+0.089±0.25 totR(w)=   +4.9 maxDD(R)=  -15.0 PF=1.15 stop~21.7NQ
+12 stops x3 no bias gradeC         n= 234 t/day=0.99 win%= 26.1 avgR=-0.030±0.11 totR(w)=   -9.4 maxDD(R)=  -32.9 PF=0.94 stop~21.7NQ
+
+===== H2 (from 2025-12-12) 237 days
+1 PRIMARY (strict, 5-10 NQ)        n=  23 t/day=0.10 win%= 30.4 avgR=+0.182±0.39 totR(w)=   +4.2 maxDD(R)=   -5.3 PF=1.25 stop~8.4NQ
+2 grade A only (IFVG+PDA/sweep)    n=   1 t/day=0.00 win%=  0.0 avgR=-1.044±0.00 totR(w)=   -1.0 maxDD(R)=   -1.0 PF=0.00 stop~9.2NQ
+3 no quality gate (any CISD)       n=  51 t/day=0.22 win%= 21.6 avgR=-0.177±0.23 totR(w)=  -10.0 maxDD(R)=  -16.6 PF=0.76 stop~8.5NQ
+4 no daily-bias filter             n=  32 t/day=0.14 win%= 21.9 avgR=-0.165±0.30 totR(w)=   -5.3 maxDD(R)=   -7.8 PF=0.80 stop~8.5NQ
+5 W1 only (9:30-10:30)             n=   1 t/day=0.00 win%=100.0 avgR=+3.000±0.00 totR(w)=   +3.0 maxDD(R)=    0.0 PF=inf stop~8.5NQ
+6 DO filter sym                    n=  13 t/day=0.06 win%= 38.5 avgR=+0.507±0.55 totR(w)=   +6.6 maxDD(R)=   -3.2 PF=1.78 stop~8.4NQ
+7 DO filter literal                n=   6 t/day=0.03 win%= 16.7 avgR=-0.372±0.62 totR(w)=   -2.2 maxDD(R)=   -4.2 PF=0.57 stop~8.4NQ
+8 stops x3 (15-30 NQ)              n=  54 t/day=0.23 win%= 14.8 avgR=-0.423±0.19 totR(w)=  -22.8 maxDD(R)=  -24.8 PF=0.48 stop~22.0NQ
+9 stops x5 (25-50 NQ)              n=  68 t/day=0.29 win%= 11.8 avgR=-0.540±0.16 totR(w)=  -34.7 maxDD(R)=  -37.7 PF=0.41 stop~34.4NQ
+10 PRIMARY zero cost               n=  23 t/day=0.10 win%= 30.4 avgR=+0.217±0.38 totR(w)=   +5.0 maxDD(R)=   -5.0 PF=1.31 stop~8.4NQ
+11 stops x3 zero cost              n=  54 t/day=0.23 win%= 14.8 avgR=-0.407±0.19 totR(w)=  -22.0 maxDD(R)=  -24.0 PF=0.49 stop~22.0NQ
+12 stops x3 no bias gradeC         n= 246 t/day=1.04 win%= 24.4 avgR=-0.050±0.11 totR(w)=  -15.8 maxDD(R)=  -46.1 PF=0.91 stop~22.5NQ
+
+===== Jun-Nov26 (bot window) 116 days
+1 PRIMARY (strict, 5-10 NQ)        n=  10 t/day=0.09 win%= 30.0 avgR=+0.166±0.59 totR(w)=   +1.7 maxDD(R)=   -5.2 PF=1.23 stop~7.9NQ
+2 grade A only (IFVG+PDA/sweep)    n=   1 t/day=0.01 win%=  0.0 avgR=-1.044±0.00 totR(w)=   -1.0 maxDD(R)=   -1.0 PF=0.00 stop~9.2NQ
+3 no quality gate (any CISD)       n=  25 t/day=0.22 win%= 12.0 avgR=-0.565±0.26 totR(w)=  -13.6 maxDD(R)=  -16.6 PF=0.40 stop~7.8NQ
+4 no daily-bias filter             n=  13 t/day=0.11 win%= 23.1 avgR=-0.117±0.47 totR(w)=   -1.5 maxDD(R)=   -6.5 PF=0.86 stop~7.8NQ
+5 W1 only (9:30-10:30)             n=0
+6 DO filter sym                    n=   5 t/day=0.04 win%= 40.0 avgR=+0.569±0.89 totR(w)=   +2.8 maxDD(R)=   -2.1 PF=1.90 stop~7.8NQ
+7 DO filter literal                n=   3 t/day=0.03 win%= 33.3 avgR=+0.303±1.10 totR(w)=   +0.9 maxDD(R)=   -1.0 PF=1.43 stop~8.2NQ
+8 stops x3 (15-30 NQ)              n=  26 t/day=0.23 win%= 15.4 avgR=-0.401±0.28 totR(w)=  -10.9 maxDD(R)=  -14.9 PF=0.49 stop~20.2NQ
+9 stops x5 (25-50 NQ)              n=  29 t/day=0.25 win%= 10.3 avgR=-0.597±0.23 totR(w)=  -16.3 maxDD(R)=  -22.3 PF=0.36 stop~34.4NQ
+10 PRIMARY zero cost               n=  10 t/day=0.09 win%= 30.0 avgR=+0.200±0.58 totR(w)=   +2.0 maxDD(R)=   -5.0 PF=1.29 stop~7.9NQ
+11 stops x3 zero cost              n=  26 t/day=0.23 win%= 15.4 avgR=-0.385±0.28 totR(w)=  -10.5 maxDD(R)=  -14.5 PF=0.50 stop~20.2NQ
+12 stops x3 no bias gradeC         n= 121 t/day=1.05 win%= 19.0 avgR=-0.255±0.14 totR(w)=  -32.6 maxDD(R)=  -43.9 PF=0.64 stop~21.7NQ
+
+===== random-entry controls (ALL days), 8 seeds
+stops x1: n~320  win% 23.3  avgR mean -0.115  range [-0.226,+0.041]  totR mean -37.5
+stops x3: n~318  win% 26.4  avgR mean -0.050  range [-0.265,+0.047]  totR mean -13.1
+
+primary by dir Counter({-1: 26, 1: 24}) by n_in_day Counter({1: 49, 2: 1}) tags [(('ob1h',), 19), (('fvg',), 15), (('sweep',), 6), (('ko',), 4), (('sweep', 'ob1h'), 3), (('ko', 'ifvg'), 2)]
+trade1 win% 26.53061224489796

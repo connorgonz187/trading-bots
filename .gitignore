@@ -42,3 +42,6 @@ backtest/data/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ── Cached news API responses — re-downloadable ─────────────────────────
+.news-cache/

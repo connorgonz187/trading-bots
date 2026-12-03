@@ -1,0 +1,2 @@
+Date,Time(ET),Symbol,Side,Action,Qty,Price,Notional,Reason,OrderID
+2026-12-03,11:30,QQQ,long,ENTRY,148,673.49,99676.19,noise band 658.27-672.51,af7c4904-df95-4704-8257-ebb877b2617e
