@@ -1,4 +1,7 @@
-# Bot B — ORB long **+** short, ATR trailing exit
+# Bot B — ORB short-only, ATR trailing exit
+
+> **Since 2026-11-23 14:40 ET Bot B is short-only** (`ORB_LONGS=false`). It was
+> long + short before that; the results below are from that period.
 
 Alpaca paper account `PA3ZJ1EX28BW`. **See the [top-level README](../README.md)**
 for how the strategy works, the safeguards, and how to run everything — this
@@ -10,9 +13,9 @@ Bot B and Bot C run **byte-identical code**. Only `.env` differs:
 
 | Flag | Bot B | Bot C |
 |---|---|---|
-| `ORB_LONGS` | **true** | false |
+| `ORB_LONGS` | false (true before 2026-11-23) | false |
 | `ORB_SHORTS` | true | true |
-| `ORB_TRAILING` | **true** (ATR trail) | false (fixed 2R) |
+| `ORB_TRAILING` | **true** (ATR trail) | false (ATR-capped target) |
 | `ORB_TRAIL_ATR_MULT` | 2 | — |
 | `ORB_TRAIL_MIN_PCT` | 1 | — |
 
@@ -20,7 +23,7 @@ Everything else — scan filters, risk caps, regime gate, sizing — is identica
 so the comparison stays clean.
 
 > If you edit `stockbot.js`, `alpaca.js`, `scan.js`, `strategy.js`, `notify.js`
-> or `flatten.js`, **copy it to `bot c/` too.** They must stay identical or the
+> or `flatten.js`, **copy it to `bot c/` and `bot f/` too.** They must stay identical or the
 > B-vs-C comparison means nothing.
 
 ## Result so far

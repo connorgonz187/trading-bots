@@ -15,6 +15,15 @@ import http from "http";
 import { readFileSync, statSync, existsSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import {
+  loadActivities,
+  roundTrips,
+  etParts,
+  surface,
+  tripStats,
+  otherCash,
+  dailyCum,
+} from "./fills.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, ".."); // the Trading folder
@@ -50,26 +59,33 @@ const BOTS = [
     startingEquity: 100000,
   },
   {
-    id: "e",
-    label: "Bot E",
-    dir: "swing",
-    account: "PA3RN0YU53QN",
-    flavor: "Swing 2%/5%, holds days",
+    // 2026-12-02: noise-band breakout on QQQ (see noise-band-summary.md), on its own
+    // new paper account (not a reset of Bot F's). Bot N runs on its own new paper account
+    // since 2026-12-02; `account` is left empty in config (it is only server-side and is stripped from /api/state).
+    id: "n",
+    label: "Bot N",
+    dir: "bot n",
+    account: "",
+    flavor: "Noise band QQQ, long + short",
     defaultSide: null,
     startingEquity: 100000,
-    // Bot E's files are named differently, and it has no EOD flatten — an open
-    // position overnight is the strategy, not a stranded-position alarm.
-    files: {
-      tickLog: "swingbot.log",
-      scanLog: "swing-scan.log",
-      trades: "swing-trades.csv",
-      watchlist: "swing-watchlist.csv",
-    },
-    holdsOvernight: true,
-    // Bot E's task fires every 30 min, not every 5 like the ORB bots, so the
-    // ORB freshness threshold would flag it STALE for most of every half hour.
-    staleAfterMin: 40,
+    files: { tickLog: "noisebot.log" },
   },
+];
+
+// Retired bots are not in BOTS: BOTS drives the live cards, PERF drives the "P&L by time of day" blocks (inside the live cards, plus the Retired row).
+// Bot F took over Bot E's account unreset, so the history is split by position open date.
+const PERF = [
+  ...["b", "c", "n"].map((id) => {
+    const bot = BOTS.find((x) => x.id === id);
+    return { ...bot, status: "active", envDir: bot.dir };
+  }),
+  // Retired 2026-12-02 when Bot N went live on its own new account. F's account is not
+  // reset, so its history is still fetched live. ownsAccount: F keeps the account's live equity and positions.
+  { id: "f", label: "Bot F", status: "retired", flavor: "ORB short-only, hold to close, retired 2026-12-02", envDir: "bot f", from: "2026-11-23", ownsAccount: true, startingEquity: 99728.17 },
+  // Bot E's account was handed to Bot F unreset; its history is in archive/swing/. 99728.17 is F's starting equity.
+  { id: "e", label: "Bot E", status: "retired", flavor: "Swing 2%/5%, multi-day, retired 2026-11-23", envDir: "bot f", until: "2026-11-23", startingEquity: 100000, endEquity: 99728.17 },
+  { id: "a", label: "Bot A", status: "retired", flavor: "ORB long-only, fixed 2R, retired 2026-07-28", static: true },
 ];
 
 // Minutes without a tick before a bot is considered stale. The ORB bots run on
@@ -527,6 +543,25 @@ async function getQuotes(symbols, env) {
   }
 }
 
+// Pure: adds pnl/pnlKind to today's CSV rows from broker fills (see buildState).
+function todayPnl(rows, { trips = [], activities = [], positions = [] }) {
+  const fillIds = new Set(activities.filter((a) => a.activity_type === "FILL").map((a) => a.order_id));
+  const closeOf = new Map(trips.filter((t) => t.closeOrderId).map((t) => [t.closeOrderId, t]));
+  const posOf = new Map(positions.map((p) => [p.symbol, p]));
+  return rows.map((r) => {
+    if ((r.Action || "").toUpperCase() === "ENTRY") {
+      const p = posOf.get(r.Symbol);
+      return Number.isFinite(p?.unrealizedPL)
+        ? { ...r, pnl: p.unrealizedPL, pnlKind: "open" }
+        : { ...r, pnl: null, pnlKind: null };
+    }
+    const t = r.OrderID ? closeOf.get(r.OrderID) : null;
+    if (t) return { ...r, pnl: Math.round(t.pnl * 100) / 100 + 0, pnlKind: "realized" };
+    if (r.OrderID && fillIds.has(r.OrderID)) return { ...r, pnl: null, pnlKind: "partial" };
+    return { ...r, pnl: null, pnlKind: null };
+  });
+}
+
 // ── aggregate everything ─────────────────────────────────────────────────────
 let stateCache = { ts: 0, data: null };
 async function buildState() {
@@ -545,10 +580,17 @@ async function buildState() {
     }).catch(() => null);
   }
 
+  // Broker fills for the P&L column come from buildPerf's 60 s cache. Not awaited:
+  // a cold gather (paginated Alpaca GETs) must not stall the 5 s live view. Reads
+  // perfEnvs from the last completed run; buildPerf shares the in-flight gather.
+  buildPerf().catch(() => {});
+
   const bots = await Promise.all(
     BOTS.map(async (bot) => {
       const env = parseEnv(bot.dir);
       const alpaca = await alpacaForBot(env);
+      const local = localForBot(bot);
+      const perf = perfEnvs[bot.dir] || {};
       // The one number that cannot drift: broker equity minus what the account
       // started with. `realized` below is reconstructed from our own CSV and is
       // only as good as the trade log (a missed flatten leaves an entry unpaired
@@ -558,12 +600,19 @@ async function buildState() {
         bot.startingEquity && alpaca.ok && alpaca.equity != null
           ? alpaca.equity - bot.startingEquity
           : null;
+      // the page never reads the account number, so it stays server-side
+      const { account, ...pub } = bot;
       return {
-        ...bot,
+        ...pub,
         paper: env.PAPER_TRADING === "true",
         alpaca,
         netSinceStart,
-        ...localForBot(bot),
+        ...local,
+        stockToday: todayPnl(local.stockToday, {
+          trips: perf.rt?.trips,
+          activities: perf.activities,
+          positions: alpaca.ok ? alpaca.positions : [],
+        }),
       };
     }),
   );
@@ -612,6 +661,220 @@ async function buildState() {
   return data;
 }
 
+// ── P&L 3D data (/api/perf) ──────────────────────────────────────────────────
+// Paper keys for one env dir, or why there are none. Refuses any non-paper base.
+function paperKeys(dir) {
+  const env = parseEnv(dir);
+  if (!env.APCA_API_KEY_ID || !env.APCA_API_SECRET_KEY)
+    return { why: `no API keys in ${dir}/.env yet` };
+  const base = env.APCA_BASE_URL || ALPACA_BASE;
+  let host = null;
+  try { host = new URL(base).hostname; } catch {} // invalid URL: host stays null, refused below
+  if (host !== "paper-api.alpaca.markets") return { why: "not a paper account; refused" };
+  return { base, keyId: env.APCA_API_KEY_ID, secret: env.APCA_API_SECRET_KEY };
+}
+
+const alpacaGet = (k, path) =>
+  fetchJson(`${k.base}${path}`, {
+    headers: { "APCA-API-KEY-ID": k.keyId, "APCA-API-SECRET-KEY": k.secret },
+  });
+
+async function loadEnv(dir) {
+  const k = paperKeys(dir);
+  if (k.why) return { why: k.why };
+  const cacheFile = join(__dirname, ".cache", `activities-${dir.replace(/[^a-z0-9]+/gi, "-")}.json`);
+  const [act, account, positions] = await Promise.all([
+    loadActivities(k, cacheFile),
+    alpacaGet(k, "/v2/account"),
+    alpacaGet(k, "/v2/positions"),
+  ]);
+  return {
+    account,
+    positions,
+    activities: act.activities,
+    loadError: act.error,
+    rt: roundTrips(act.activities),
+  };
+}
+
+// Pure: turns per-env data into the /api/perf payload. envs[dir] is either
+// { why } (unavailable) or { account, positions, activities, loadError, rt }.
+function assemblePerf({ bots, envs, accounts, errors: extra = [], notes: extraNotes = [] }) {
+  const notes = [...extraNotes];
+  const errors = [...extra];
+
+  // Two checked dirs on one account would each count the other's P&L.
+  const groups = new Map();
+  for (const [dir, num] of Object.entries(accounts))
+    groups.set(num, [...(groups.get(num) || []), dir]);
+  for (const dirs of groups.values()) {
+    if (dirs.length < 2) continue;
+    if (dirs.length === 2 && dirs.includes("bot f") && dirs.includes("archive/swing"))
+      notes.push("Bot E and Bot F share one Alpaca account; its history is split at 2026-11-23 by position open date.");
+    else notes.push(`WARNING: ${dirs.join(", ")} use the same Alpaca account and are not split.`);
+  }
+  if (accounts["bot f"] && accounts["archive/swing"] && accounts["bot f"] !== accounts["archive/swing"])
+    notes.push("archive/swing is a different Alpaca account from bot f.");
+
+  const qtyOf = (p) => (p.side === "short" ? -1 : 1) * Math.abs(Number(p.qty));
+  // +0 turns -0 into 0; float residue like -1.8e-12 would otherwise show as "gap −$0.00"
+  const cents = (x) => Math.round(x * 100) / 100 + 0;
+  const out = [];
+  const avail = []; // available bots, for the equity chart
+  for (const b of bots) {
+    const head = { id: b.id, label: b.label, status: b.status, flavor: b.flavor, note: null };
+    if (b.static) {
+      out.push({
+        ...head, available: false,
+        why: "Fills not on the Pi: Bot A's keys stayed with archive/bot-a-orb on the Windows machine. Totals below are from POSTMORTEM-BOT-A.md (broker-verified there).",
+        weeks: [], cells: [],
+        stats: { trades: 83, wins: null, losses: null, winRate: 36.1, pf: 0.56, net: -752.19, maxDD: null, first: "2026-06-05", last: "2026-07-27", outsideRth: { n: 0, pnl: 0 }, fewTrades: false },
+        recon: null,
+      });
+      continue;
+    }
+    const env = envs[b.envDir];
+    if (env.why) {
+      if (env.thrown) errors.push(`${b.label}: ${env.why}`);
+      out.push({ ...head, available: false, why: env.why, weeks: [], cells: [], stats: null, recon: null });
+      continue;
+    }
+    if (env.loadError) errors.push(`${b.label}: ${env.loadError}`);
+
+    // from/until split a shared account by position open date (Bot E / Bot F)
+    const inWindow = (x) => {
+      const d = etParts(x.openTime).date;
+      return (!b.from || d >= b.from) && (!b.until || d < b.until);
+    };
+    const trips = env.rt.trips.filter(inWindow);
+    const s = surface(trips);
+    const other = otherCash(env.activities, { from: b.from, to: b.until });
+    const retired = b.status === "retired";
+    // A retired bot that does not own its account (Bot E) ends at its handover figure and has no live positions.
+    const handedOver = retired && !b.ownsAccount;
+    const start = b.startingEquity;
+    const end = handedOver ? b.endEquity : Number(env.account.equity);
+    const brokerNet = end - start;
+    const realized = trips.reduce((x, t) => x + t.pnl, 0);
+    // Open episodes from before `from` belong to the previous bot on this account; their live positions are not counted here.
+    const carried = b.from ? env.rt.open.filter((ep) => etParts(ep.openTime).date < b.from) : [];
+    const counted = handedOver ? [] : env.positions.filter((p) => !carried.some((ep) => ep.symbol === p.symbol));
+    const unrealized = counted.reduce((x, p) => x + Number(p.unrealized_pl), 0);
+    const gap = brokerNet - realized - unrealized - other.total;
+
+    const rn = [];
+    if (handedOver) rn.push(`End equity is the handover figure Bot F starts from (${b.endEquity}).`);
+    if (env.rt.skipped.n > 0) {
+      const r = env.rt.skipped.byReason;
+      rn.push(`${env.rt.skipped.n} fill rows skipped (badSide ${r.badSide}, badQtyOrPrice ${r.badQtyOrPrice})`);
+    }
+    const ca = trips.filter((t) => t.corpAction).length;
+    if (ca) rn.push(`${ca} round trips crossed a corporate action (split etc.); P&L is from cash flows`);
+    for (const p of env.positions)
+      if (carried.some((ep) => ep.symbol === p.symbol))
+        rn.push(`${p.symbol}: position opened before ${b.from} (Bot E), excluded from unrealized`);
+    for (const ep of env.rt.open.filter(inWindow)) {
+      if (handedOver) {
+        rn.push(`open at handover: ${ep.symbol} ${ep.pos} (carried into Bot F's period; not counted here)`);
+        continue;
+      }
+      const hit = counted.some((p) => p.symbol === ep.symbol && Math.abs(qtyOf(p) - ep.pos) < 1e-9);
+      rn.push(hit
+        ? `open: ${ep.symbol} ${ep.pos} (unrealized counted)`
+        : `UNRESOLVED: ${ep.symbol} qty ${ep.pos}, cash $${ep.cash.toFixed(2)}: fills never closed and the broker shows no matching position`);
+    }
+    if (env.loadError) rn.push(`activities load error: ${env.loadError}`);
+    const types = Object.entries(other.byType).filter(([, v]) => v);
+    if (types.length) rn.push(`other cash: ${types.map(([k, v]) => `${k} $${v.toFixed(2)}`).join(", ")}`);
+    if (other.capital) rn.push(`capital journals/deposits in window: $${other.capital.toFixed(2)} (treated as starting capital, not P&L)`);
+
+    const ts = tripStats(trips);
+    out.push({
+      ...head, available: true, why: null,
+      weeks: s.weeks, cells: s.cells,
+      stats: { ...ts, net: cents(ts.net), maxDD: cents(ts.maxDD), outsideRth: s.outsideRth },
+      recon: {
+        start: cents(start), end: cents(end), brokerNet: cents(brokerNet), realized: cents(realized),
+        unrealized: cents(unrealized), other: cents(other.total), gap: cents(gap), notes: rn,
+      },
+    });
+    avail.push({ id: b.id, label: b.label, status: b.status, daily: dailyCum(trips) });
+  }
+
+  // Equity: union of trade-close dates; each bot carries its cum forward from its first date.
+  const dates = [...new Set(avail.flatMap((a) => a.daily.map(([d]) => d)))].sort();
+  const series = avail.map((a) => {
+    const m = new Map(a.daily);
+    let last = null;
+    return { id: a.id, label: a.label, status: a.status, cum: dates.map((d) => (m.has(d) ? (last = m.get(d)) : last)) };
+  });
+  const total = dates.map((_, i) => series.reduce((sum, x) => (x.cum[i] == null ? sum : sum + x.cum[i]), 0));
+
+  // one z scale for every surface, so the bots are comparable
+  let zMax = 1;
+  for (const x of out) for (const row of x.cells) for (const c of row) if (c) zMax = Math.max(zMax, Math.abs(c.cum));
+
+  return {
+    bots: out,
+    scale: { zMax },
+    buckets: surface([]).buckets,
+    equity: { dates, series, total },
+    notes,
+    errors,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+async function gatherPerf() {
+  const dirs = [...new Set(PERF.filter((b) => !b.static).map((b) => b.envDir))];
+  const envs = {};
+  await Promise.all(
+    dirs.map(async (dir) => {
+      // one env failing must not break the others
+      try {
+        envs[dir] = await loadEnv(dir);
+      } catch (e) {
+        envs[dir] = { why: String(e.message || e), thrown: true };
+      }
+    }),
+  );
+  perfEnvs = envs;
+  const accounts = {};
+  const notes = [];
+  for (const dir of dirs)
+    if (envs[dir].account?.account_number) accounts[dir] = envs[dir].account.account_number;
+  // archive/swing is checked only for its account number, to catch a shared account
+  const swing = paperKeys("archive/swing");
+  if (!swing.why) {
+    try {
+      const acct = await alpacaGet(swing, "/v2/account");
+      if (acct.account_number) accounts["archive/swing"] = acct.account_number;
+    } catch {
+      // Expected once Bot E's keys are revoked; not an error for the active bots.
+      notes.push("archive/swing keys are no longer valid, so Bot E's share of Bot F's account is taken from config (README: Bot F took over Bot E's account on 2026-11-23).");
+    }
+  }
+  return assemblePerf({ bots: PERF, envs, accounts, errors: [], notes });
+}
+
+// 60 s cache; concurrent callers share one in-flight gather.
+let perfCache = { ts: 0, data: null };
+let perfInflight = null;
+let perfEnvs = {}; // last gather's per-env data (trips, activities), read by buildState
+function buildPerf() {
+  if (perfCache.data && Date.now() - perfCache.ts < 60000) return Promise.resolve(perfCache.data);
+  if (!perfInflight)
+    perfInflight = gatherPerf()
+      .then((data) => {
+        perfCache = { ts: Date.now(), data };
+        return data;
+      })
+      .finally(() => {
+        perfInflight = null;
+      });
+  return perfInflight;
+}
+
 // ── http server ──────────────────────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
   try {
@@ -619,6 +882,24 @@ const server = http.createServer(async (req, res) => {
       const html = readFileSync(join(__dirname, "public", "index.html"));
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       return res.end(html);
+    }
+    if (req.url === "/surface.js") {
+      let js;
+      try {
+        js = readFileSync(join(__dirname, "public", "surface.js"));
+      } catch {
+        return res.writeHead(404).end("not found");
+      }
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      return res.end(js);
+    }
+    if (req.url.startsWith("/api/perf")) {
+      const data = await buildPerf();
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+      return res.end(JSON.stringify(data));
     }
     if (req.url.startsWith("/api/state")) {
       const data = await buildState();
@@ -660,7 +941,11 @@ server.on("error", (e) => {
   throw e;
 });
 
-server.listen(PORT, () => {
+// HOST unset = all interfaces (the old behaviour). On the Pi it is 127.0.0.1:
+// Tailscale runs there in userspace mode and forwards tailnet connections to
+// localhost, so that binding is reachable over Tailscale but not from the LAN.
+// There is no login on this page — do not bind it wider than that.
+server.listen(PORT, process.env.HOST, () => {
   console.log(`\n  Tradex → http://localhost:${PORT}\n`);
   console.log(`  Read-only. Polls ${BOTS.length} Alpaca paper accounts + local files.`);
   console.log("  Ctrl+C to stop.\n");

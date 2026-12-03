@@ -43,6 +43,7 @@
  *   node regime.js --show              print the current regime.json
  *   node regime.js --set short_only --why "..."      override (see skill)
  *   node regime.js --set both --why "..." --by connor
+ *   node regime.js --force   bypass the holiday and after-09:25 guards
  *
  * HOW THE BOTS CONSUME IT
  * stockbot.js reads regime.json each cycle and can only ever NARROW what the env
@@ -222,10 +223,22 @@ export async function computeRegime() {
 
   // News component: net weighted risk tone over the window, damped by /3 and
   // clamped to ±3 so a noisy news day can move the call but never own it alone.
-  let news = { score: 0, off: 0, on: 0, total: 0, macro: 0, topOff: [], topOn: [] };
+  let news = { score: 0, off: 0, on: 0, total: 0, macro: 0, topOff: [], topOn: [], rejectedSample: [] };
   try {
     const items = await fetchNews();
     const macro = items.filter(isMacro);
+    // Keep a few REJECTED headlines and why, so a dead news component can be
+    // diagnosed offline. Since 2026-11-18 every headline was rejected and the
+    // only trace was "macroHeadlines: 0" — nothing said why.
+    const rejected = items
+      .filter((n) => !isMacro(n))
+      .slice(0, 8)
+      .map((n) => ({
+        why: BOILERPLATE.test(n.headline || "") ? "boilerplate" : `tickers=${(n.symbols || []).length}`,
+        headline: (n.headline || "").slice(0, 140),
+      }));
+    if (items.length && !macro.length)
+      notes.push(`news=0: none of ${items.length} headlines passed the macro filter (isMacro) — see inputs.news.rejectedSample`);
     let off = 0;
     let on = 0;
     for (const n of macro) {
@@ -241,7 +254,7 @@ export async function computeRegime() {
       }
     }
     const raw = off - on;
-    news = { ...news, off, on, total: items.length, macro: macro.length, score: Math.max(-3, Math.min(3, -raw / 2)) };
+    news = { ...news, off, on, total: items.length, macro: macro.length, rejectedSample: rejected, score: Math.max(-3, Math.min(3, -raw / 2)) };
     // NOTE the sign: raw is risk-OFF minus risk-ON, so a positive raw is bearish
     // and must push the score NEGATIVE (toward short_only).
   } catch (e) {
@@ -305,7 +318,7 @@ export async function computeRegime() {
       oil: oil.score,
     },
     inputs: {
-      news: { headlines: news.total, macroHeadlines: news.macro, riskOffWeight: news.off, riskOnWeight: news.on, sampleOff: news.topOff, sampleOn: news.topOn },
+      news: { headlines: news.total, macroHeadlines: news.macro, riskOffWeight: news.off, riskOnWeight: news.on, sampleOff: news.topOff, sampleOn: news.topOn, rejectedSample: news.rejectedSample },
       spy: { last: trend.last, sma20: trend.sma20 },
       vixy: { last: vol.last, sma10: vol.sma10, pctVsSma: vol.pct === null ? null : Number(vol.pct.toFixed(2)) },
       uso: { pct5d: oil.pct5d === null ? null : Number(oil.pct5d.toFixed(2)) },
@@ -439,6 +452,40 @@ async function main() {
     console.log(describe(out));
     if (!has("quiet")) await notify(`${out.date} OVERRIDE -> ${set} (${out.source}): ${why}`);
     return;
+  }
+
+  // Skip non-trading days (2026-11-26 Thanksgiving still wrote a row). Fails
+  // OPEN: if the calendar can't be read we compute as before.
+  if (!has("force") && !has("dry")) {
+    const today = etDate();
+    try {
+      const base = cfg("APCA_BASE_URL", "https://paper-api.alpaca.markets");
+      const res = await fetch(`${base}/v2/calendar?start=${today}&end=${today}`, {
+        headers: { "APCA-API-KEY-ID": KEY, "APCA-API-SECRET-KEY": SECRET },
+      });
+      if (res.ok) {
+        const days = await res.json();
+        if (Array.isArray(days) && !days.some((d) => d.date === today)) {
+          console.log(`${today} is not a trading day — no regime written (use --force to override).`);
+          return;
+        }
+      }
+    } catch {
+      /* fail open */
+    }
+  }
+
+  // The stance is a PRE-market call. 70 of 89 history rows were written off the
+  // 08:55 slot, some mid-session, silently changing what the bots read. After
+  // 09:25 ET an auto run no longer writes; --dry still prints, --set still
+  // overrides, --force bypasses.
+  if (!has("force") && !has("dry")) {
+    const hm = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23", hour: "2-digit", minute: "2-digit" }).format(new Date());
+    const [h, m] = hm.split(":").map(Number);
+    if (h * 60 + m >= 9 * 60 + 25) {
+      console.log(`refusing to write the auto stance at ${hm} ET (after 09:25). Use --dry, --set, or --force.`);
+      return;
+    }
   }
 
   const r = await computeRegime();

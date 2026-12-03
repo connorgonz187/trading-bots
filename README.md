@@ -13,14 +13,16 @@ placed a live order, and the live paths are latched off by design.
 
 | Folder | What it is |
 |---|---|
-| `bot b/` | Alpaca ORB — long **+** short, ATR trailing exit (`PA3ZJ1EX28BW`) |
-| `bot c/` | Alpaca ORB — short-only, fixed 2R bracket (`PA3ZMXLQJZXX`) |
-| `swing/` | **Bot E** — multi-day swing, 2% stop / 5% target, holds overnight (`PA3RN0YU53QN`) |
+| `bot b/` | Alpaca ORB — short-only (since 2026-11-23), ATR trailing exit (`PA3ZJ1EX28BW`) |
+| `bot c/` | Alpaca ORB — short-only, target capped at min(ORB_R × OR range, ORB_TARGET_ATR_MULT × ATR(14)) (`PA3ZMXLQJZXX`) |
+| `bot f/` | Alpaca ORB — short-only, **no reachable target, held until the OR stop or the EOD flatten** (15:50 ET on a normal day = real close − `ORB_FLATTEN_LEAD_MIN`; target placed out of reach: `ORB_R=5`, `ORB_TARGET_ATR_MULT=0`; no trail). Added 2026-11-23 on Bot E's old account (`PA3RN0YU53QN`). See [bot f/README.md](bot f/README.md) |
+| `bot n/` | **Noise-band breakout on QQQ** (added 2026-12-02), long + short, 30-min checks, replaces Bot F once `bot n/.env` has keys from a $100k-reset paper account. See [bot n/README.md](bot n/README.md) |
+| `archive/swing/` | **RETIRED 2026-11-23** (17 trades, −$272, no verdict; account handed to Bot F). Was **Bot E** — multi-day swing, 2% stop / 5% target, holds overnight (`PA3RN0YU53QN`) |
 | `regime.js` | Pre-market **direction call** — writes `regime.json`, read by B and C |
-| `backtest/` | Offline strategy research — engine, strategies, candle cache |
+| `backtest/` | Offline strategy research — engine, strategies, candle cache (not on the Pi — still on the old Windows machine) |
 | `dashboard/` | Local read-only monitor (`node dashboard/server.js` → :4000) |
-| `archive/bot-a-orb/` | Retired Bot A (long-only ORB) — code and full trade history |
-| `archive/crypto-donchian/` | Retired Coinbase donchian bot — code and decision log |
+| `archive/bot-a-orb/` | Retired Bot A (long-only ORB) — code and full trade history (not on the Pi — still on the old Windows machine) |
+| `archive/crypto-donchian/` | Retired Coinbase donchian bot — code and decision log (not on the Pi — still on the old Windows machine) |
 
 `bot b` and `bot c` are **runtime clones of identical code**. Only `.env`
 differs. If you edit shared logic (`stockbot.js`, `alpaca.js`, `scan.js`,
@@ -30,6 +32,16 @@ must stay byte-identical or the comparison is meaningless.
 ---
 
 ## Current state of the experiment
+
+### Since the Pi migration (2026-11-23)
+
+From 2026-11-23, Bots B, C and F are three **exit variants of one short-only ORB entry** (see [bot f/README.md](bot f/README.md#whats-different) for the side-by-side table). They take the same signals and differ only in how they leave: B uses an ATR trailing stop, C a target capped at min(`ORB_R` × opening-range height, `ORB_TARGET_ATR_MULT` × ATR(14)) — in practice 0.38–0.99R over 2026-11-24..30, not 2R — and F has no reachable target, so it is held until the OR stop or the EOD flatten (15:50 ET on a normal day = real close − `ORB_FLATTEN_LEAD_MIN`). `ORB_LONGS` is off for B (since 2026-11-23 14:40 ET).
+
+All three run **`ORB_NEWS_REGIME=false`** since 2026-11-23 14:40 ET, so the daily regime call is written but not applied (see [Direction](#direction--the-daily-regime-call)).
+
+First post-migration result, [REPORT-PI-2026-11-30.md](REPORT-PI-2026-11-30.md): broker net **−$630.98** across B/C/F over 2026-11-23..30 (B −174.14, C −190.85, F −265.99). All 27 trades were shorts, on 4 trading days, from 9 signals that all three bots shared. That sample cannot measure an edge.
+
+The two-month history below is kept as the record of the earlier configuration.
 
 Two months of forward testing, 2026-06-05 → 2026-07-27, all figures
 reconstructed from **Alpaca fill records** and reconciled against account equity:
@@ -77,6 +89,36 @@ It is funded anyway because a flat backtest is still worth a forward test, and
 because the swing question deserves its own answer rather than an inherited one.
 That is the intended use of this repo's tooling: measure a premise before it
 becomes a funded account, which is the one thing Bot D failed to do.
+
+---
+
+## Loss-control repairs (2026-12-01)
+
+Ranks 1–5 of [reports/ORB win rate and loss control.md](reports/ORB%20win%20rate%20and%20loss%20control.md), landed identically in `bot b`, `bot c` and `bot f`. **This is a new program version**: every signal now carries a config hash (`cfg=` in `stockbot.log`, `cfg` in `stock-signals.jsonl`), and nothing from before 2026-12-01 should be pooled with it.
+
+**On by default (protection and plumbing only):**
+
+| Change | Where | Knob |
+|---|---|---|
+| Exit legs (bracket stop/target, trailing stop) are GTC, so a missed flatten no longer leaves a naked position overnight | `alpaca.js`, `stockbot.js` | `ORB_EXIT_TIF=gtc` (`day` = old) |
+| Bot b's entry carries its own stop leg (OTO), swapped for the trailing stop after the fill; if the trail is refused a plain GTC stop goes back on and an alert fires | `stockbot.js` | — |
+| Closed-market guard runs before the EOD flatten: no more market closes fired at 15:50 on an already-closed half-day; open positions alert and are swept at the next open | `stockbot.js` | — |
+| Flattens cancel and close one symbol at a time (a failed close strips at most that symbol's stop); `flatten.js` alerts and exits 2 if anything is left | `stockbot.js`, `flatten.js` | — |
+| `ORB_LAST_ENTRY` accepts `HH:MM` (`"15:30"` used to parse as 15) | `stockbot.js`, `.env.example` | — |
+| State file written atomically, with a `.prev` copy used if the main file is unreadable | `stockbot.js` | — |
+| Exits with no broker fill are retried for 3 cycles, then logged **unpriced** (empty Price, reason `-unpriced`) instead of at the entry price, and their full risk is charged to the daily kill switch | `stockbot.js` | — |
+| One row per entry/exit in `stock-signals.jsonl`: signal and fill price, stop, risk, R, MAE/MFE in R, order ids, config hash; bot b's order ids are no longer empty | `stockbot.js` | `STOCK_SIGNALLOG` |
+
+**Log-only until the logs look right** (they print `would skip … trading anyway`; switch to `enforce` / `sip` in `.env` yourself):
+
+| Check | Knob |
+|---|---|
+| One share risks more than 1.5 × `STOCK_RISK_USD` | `ORB_RISK_GUARDS=log`, `ORB_MAX_RISK_MULT=1.5` |
+| Open-risk budget: realized (or broker) day P/L − open risk − this trade's risk would breach `ORB_MAX_DAILY_LOSS` | `ORB_RISK_GUARDS=log` |
+| Short not `easy_to_borrow`, or under Rule 201 (≥10% below prior close today or yesterday) | `ORB_SHORT_HYGIENE=log`, `ORB_SSR_PCT=10` |
+| Opening range from the consolidated SIP tape (free once 15 min old, so from ~10:01 ET) vs IEX; prints disagreements | `ORB_LEVELS_FEED=log` |
+
+**Still yours to do** (the code cannot): set `ORB_PROTECT_STOP=on` in each `.env` if you want the GTC catastrophe stop placed on positions a flatten could not close; check the first half-day (next: 2026-12-24) flattens before the bell; LULD-pause detection, consolidated-tape ATR/VWAP and the cron `timeout 600` were not changed. A pre-change copy of the code is in `../bot-backup-2026-12-01-pre-orb-repairs/`.
 
 ---
 
@@ -130,11 +172,11 @@ top 8 to `watchlist.csv`. It chooses what to watch; it does not trade.
 
 `stockbot.js` (every 5 min, 9:30–16:00) builds the first 15 minutes as the
 opening range, and on a break places a **bracket order** — market entry with a
-resting stop at the far side of the range and a target at `entry ± R×range`.
+resting stop at the far side of the range and a target at `entry ± R×range`, further capped at `ORB_TARGET_ATR_MULT` × ATR(14) on 5-minute bars (whichever is closer to entry).
 Alpaca holds both legs server-side so they fill intrabar. Position size is
 `STOCK_RISK_USD / (entry − stop)`, capped by `STOCK_MAX_NOTIONAL`.
 
-Safeguards, all env-tunable and on by default:
+Safeguards, all env-tunable. The older safeguards are on by default; the 2026-11-30 shadow entry gate and beta-cluster cap (and the protective stop) ship in log-only mode by default, per the repo rule that new risk-affecting behaviour is logged before it is enforced:
 
 - **Concentration cap** — no single position may be worth more than
   `STOCK_MAX_NOTIONAL_PCT` (default **7**) percent of account **equity**, read
@@ -164,10 +206,16 @@ Safeguards, all env-tunable and on by default:
 - **Short-refusal latching** — a broker "cannot be sold short" is cached for the
   day instead of being retried every 5 minutes (SQQQ was re-rejected 99 times in
   one account before this).
+- **Broker-clock EOD flatten (added 2026-11-30)** — the flatten time is `next_close` from Alpaca `/v2/clock` minus `ORB_FLATTEN_LEAD_MIN` (default 10), so early-close days flatten before the bell. `pi-cron.sh` backs it up with `flatten.js --near-close` at 12:57/12:59 and 15:57/15:59.
+- **Carried-position tracking (added 2026-11-30)** — positions left over from a prior session are tracked as "carried", retried every cycle and logged from broker fills. `ORB_PROTECT_STOP=off|log|on` (default `log`): `log` only logs the protective stop it *would* place and sends no order; `on` places the GTC protective stop at `ORB_PROTECT_STOP_PCT` (default 3); `off` disables it.
+- **Shadow entry gate (added 2026-11-30, log-only by default)** — `ORB_REGIME_SHADOW_BAND_PCT` (default 0.10) and `ORB_REGIME_CONFIRM_CYCLES` (default 2) define a stricter entry check. `ORB_REGIME_CONFIRM_MODE=log|enforce` (default `log`) only records what it would have blocked.
+- **Beta-cluster cap (added 2026-11-30, log-only by default)** — `ORB_CLUSTER_MODE=off|log|enforce` (default `log`) with `ORB_CLUSTER_MAX_PER_DAY` (default 2) limits how many entries a day can come from one beta cluster.
 
 ---
 
 ## Direction — the daily regime call
+
+**Status since 2026-11-23:** no bot applies this stance. All three run `ORB_NEWS_REGIME=false` (since 14:40 ET that day), so `regime.js` still writes `regime.json` each day but nothing reads it. Since 2026-11-30 `regime.js` also records rejected-headline samples, skips non-trading days, and refuses automatic writes after 09:25 ET unless run with `--force`.
 
 Until now each account's direction was a constant: B long+short forever, C
 short-only forever. That ignores the tape, and the forward test's clearest
@@ -212,7 +260,7 @@ Two rules the bots enforce on top:
   as the notional caps. `long_only` cannot make short-only account C take a
   long; C just stands down that day. Note that this *does* change what C tests:
   it is no longer short-every-day. Set `ORB_NEWS_REGIME=false` on C to keep the
-  original clean comparison running.
+  original clean comparison running. Since 2026-11-23 all three bots run `ORB_NEWS_REGIME=false` (C included), so the regime call is no longer applied on any account; the sentence above is kept as history.
 - **It fails open** — a missing, malformed or stale file (date ≠ today, ET)
   leaves the env flags untouched. A scheduler hiccup at 8:55 must not silently
   stand an account down. `node selftest-regime.js` in either bot folder covers

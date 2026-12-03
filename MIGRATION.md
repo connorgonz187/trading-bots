@@ -1,5 +1,14 @@
 # Migrating the trading bots to a new machine
 
+> **Since 2026-11-23 the bots run on the Raspberry Pi** (`admin@watcher` over
+> Tailscale, `~/trading/bot`), scheduled by one crontab line that calls
+> `pi-cron.sh` every weekday minute. The Windows tasks on CONNORSG16 are
+> **disabled** — do not re-enable them or re-run `setup-laptop.ps1` while the
+> Pi's crontab line exists, or every order is sent twice (see 2026-07-28).
+> The live logs, state and trade CSVs are now the Pi's copies; the ones in this
+> folder stopped updating at the switch. The rest of this file describes the
+> old Windows setup.
+
 Everything here is **paper trading**. The bot files are portable; the Windows
 scheduled tasks and power settings are machine-specific and must be recreated.
 

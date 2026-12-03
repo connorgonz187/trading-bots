@@ -118,6 +118,8 @@ export const placeOrder = (body) =>
   api(BASE, "/v2/orders", { method: "POST", body: JSON.stringify(body) });
 export const getOrders = (query = "") => api(BASE, `/v2/orders${query}`);
 export const getOrder = (id) => api(BASE, `/v2/orders/${id}`);
+// Includes the bracket/OTO legs so a caller can find the stop leg's id.
+export const getOrderNested = (id) => api(BASE, `/v2/orders/${id}?nested=true`);
 // Look an order up by the id WE chose. Used to tell the two meanings of a
 // duplicate-id rejection apart: a live twin order (another instance beat us to
 // it) vs. our own earlier attempt that the broker rejected (safe to re-send
@@ -135,13 +137,16 @@ export const cancelAllOrders = () =>
 // Bracket order: market buy that, once filled, leaves a resting take-profit
 // (limit) + stop-loss (stop) pair at the broker — they fill INTRABAR, so no
 // 5-min polling slippage on exits.
-export const placeBracketBuy = ({ symbol, qty, takeProfit, stopLoss, clientOrderId }) =>
+// 2026-12-01: exit legs can now be GTC via `tif` (see reports/ORB win rate and loss control.md).
+// 2026-11-27: day legs expired at the 13:00 half-day close and C/F carried NVDA/RIG shorts
+// over a weekend with no stop. Default "day" keeps existing callers unchanged.
+export const placeBracketBuy = ({ symbol, qty, takeProfit, stopLoss, clientOrderId, tif = "day" }) =>
   placeOrder({
     symbol,
     qty: String(qty),
     side: "buy",
     type: "market",
-    time_in_force: "day",
+    time_in_force: tif,
     order_class: "bracket",
     take_profit: { limit_price: takeProfit.toFixed(2) },
     stop_loss: { stop_price: stopLoss.toFixed(2) },
@@ -150,13 +155,13 @@ export const placeBracketBuy = ({ symbol, qty, takeProfit, stopLoss, clientOrder
 
 // Mirror of the above for a SHORT: market sell opens the short, the resting
 // take-profit (limit BELOW entry) + stop-loss (stop ABOVE entry) close it.
-export const placeBracketSell = ({ symbol, qty, takeProfit, stopLoss, clientOrderId }) =>
+export const placeBracketSell = ({ symbol, qty, takeProfit, stopLoss, clientOrderId, tif = "day" }) =>
   placeOrder({
     symbol,
     qty: String(qty),
     side: "sell",
     type: "market",
-    time_in_force: "day",
+    time_in_force: tif,
     order_class: "bracket",
     take_profit: { limit_price: takeProfit.toFixed(2) },
     stop_loss: { stop_price: stopLoss.toFixed(2) },
@@ -176,14 +181,50 @@ export const placeMarket = ({ symbol, qty, side, clientOrderId }) =>
 
 // Native broker-side trailing stop — ratchets with the price, fills intrabar.
 // trailPrice is the $ distance the stop trails behind the best price.
-export const placeTrailingStop = ({ symbol, qty, side, trailPrice, clientOrderId }) =>
+export const placeTrailingStop = ({ symbol, qty, side, trailPrice, clientOrderId, tif = "day" }) =>
   placeOrder({
     symbol,
     qty: String(qty),
     side,
     type: "trailing_stop",
-    time_in_force: "day",
+    time_in_force: tif,
     trail_price: trailPrice.toFixed(2),
+    ...(clientOrderId ? { client_order_id: clientOrderId } : {}),
+  });
+
+// Market entry that carries its own stop leg (order_class "oto"), so a position
+// is protected from the moment it fills. 2026-12-01: bot b's trailing stop was
+// sent up to ~15s after the fill, and a failed submit left a naked position.
+export const placeOtoEntry = ({ symbol, qty, side, stopPrice, tif = "day", clientOrderId }) =>
+  placeOrder({
+    symbol,
+    qty: String(qty),
+    side,
+    type: "market",
+    time_in_force: tif,
+    order_class: "oto",
+    stop_loss: { stop_price: stopPrice.toFixed(2) },
+    ...(clientOrderId ? { client_order_id: clientOrderId } : {}),
+  });
+
+// Cancel ONE order by id. The close-retry path used to call cancelAllOrders()
+// on any 403, which also cancels the bot's OWN still-working close order — the
+// leading suspect for the 2026-11-30 09:30 stranded sweep, where both NVDA and
+// RIG close orders ended "canceled" and the shorts sat open until 15:50.
+export const cancelOrder = (id) => api(BASE, `/v2/orders/${id}`, { method: "DELETE" });
+
+// Plain GTC stop order. Used to protect a position the bot could NOT close:
+// bracket legs are time_in_force "day", so on 2026-11-27 (13:00 half-day close)
+// they expired at the bell and C/F's NVDA and RIG shorts sat over a weekend
+// with no stop at all. GTC survives the session; the next flatten cancels it.
+export const placeStopOrder = ({ symbol, qty, side, stopPrice, clientOrderId }) =>
+  placeOrder({
+    symbol,
+    qty: String(qty),
+    side,
+    type: "stop",
+    time_in_force: "gtc",
+    stop_price: stopPrice.toFixed(2),
     ...(clientOrderId ? { client_order_id: clientOrderId } : {}),
   });
 
@@ -196,11 +237,16 @@ export const snapshots = (symbols) =>
   api(DATA, `/v2/stocks/snapshots?symbols=${symbols.join(",")}&feed=iex`);
 
 // ── Recent intraday bars (NOTE: free feed is ~15 min delayed) ──
-export async function recentBars(symbol, timeframe = "5Min", startISO) {
+// 2026-12-01: SIP (consolidated) historical bars are free on the basic plan only when
+// the requested window ends >=15 min ago (see reports/ORB win rate and loss control.md).
+// The default stays IEX, so existing callers are unchanged.
+export async function recentBars(symbol, timeframe = "5Min", startISO, opts = {}) {
   const start = startISO || new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const feed = opts.feed || "iex";
+  const endQ = opts.endISO ? `&end=${encodeURIComponent(opts.endISO)}` : "";
   const j = await api(
     DATA,
-    `/v2/stocks/${symbol}/bars?timeframe=${timeframe}&start=${start}&limit=1000&feed=iex&adjustment=raw`,
+    `/v2/stocks/${symbol}/bars?timeframe=${timeframe}&start=${start}&limit=1000&feed=${feed}&adjustment=raw${endQ}`,
   );
   return (j.bars || []).map((b) => ({
     time: new Date(b.t).getTime(),

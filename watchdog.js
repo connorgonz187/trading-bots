@@ -49,12 +49,15 @@ if (!["open", "close"].includes(MODE)) {
 const BOTS = [
   { name: "Bot B", dir: "bot b", log: "stockbot.log" },
   { name: "Bot C", dir: "bot c", log: "stockbot.log" },
-  { name: "Bot E", dir: "swing", log: "swingbot.log" },
-];
+  { name: "Bot F", dir: "bot f", log: "stockbot.log" },
+  { name: "Bot N", dir: "bot n", log: "noisebot.log" },
+].filter((b) => readEnv(b.dir).APCA_API_KEY_ID) // a bot with no keys is not scheduled — don't alert on it
+  // 2026-12-02: Bot N replaces Bot F; pi-cron.sh stops F once "bot n/.env" has keys.
+  .filter((b) => b.name !== "Bot F" || !readEnv("bot n").APCA_API_KEY_ID);
 
-// Bot E holds overnight by design, so "flat at the close" is not a failure for
-// it — only the ORB bots are swept. Keep this in sync with the account layout.
-const FLATTENS_EOD = new Set(["Bot B", "Bot C"]);
+// Every bot listed here must be flat after the close. (The retired swing bot,
+// Bot E, held overnight by design and was the one exception.)
+const FLATTENS_EOD = new Set(["Bot B", "Bot C", "Bot F", "Bot N"]);
 
 const etFmt = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York", hourCycle: "h23",

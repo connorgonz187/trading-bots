@@ -10,6 +10,7 @@
 import "dotenv/config";
 import { existsSync, writeFileSync, appendFileSync } from "fs";
 import { getClock, mostActives, movers, snapshots } from "./alpaca.js";
+import { newsContext, csvSafe } from "./newsContext.js";
 
 const MIN_PRICE = Number(process.env.SCAN_MIN_PRICE || "5");
 const MAX_PRICE = Number(process.env.SCAN_MAX_PRICE || "500");
@@ -121,24 +122,28 @@ async function main() {
 
   addTop(rows, "High Volatility", "volty", 3);
   addTop(rows, "Big Mover %", "ch", 3);
-  addTop(rows, "Most Active", "v", 2);
-  addTop(rows.filter((r) => r.price >= 20 && r.price <= 100), "Mid-Priced", "v", 2);
+  // "Most Active" and "Mid-Priced" (both ranked by volume, not movement) were
+  // dropped 2026-11-23. Broker fills 2026-06-08..11-19, intraday, B and C
+  // combined: those two lists lost $1,077 over 143 trades (PF 0.66 in Jun-Jul,
+  // 0.41 in Aug-Nov) while the two lists above were roughly flat. So the
+  // watchlist is now at most 6 names. Restore from git history to re-test.
 
   const final = [...pick.values()].slice(0, TOP);
+  const ctx = await newsContext(final.map((r) => r.sym));
 
   if (!existsSync(FILE)) {
-    writeFileSync(FILE, "Date,Symbol,Category,Price,PctChange,Volatility%,Volume\n");
+    writeFileSync(FILE, "Date,Symbol,Category,Price,PctChange,Volatility%,Volume,NewsScore,NewsWhy\n");
   }
   for (const r of final) {
     appendFileSync(
       FILE,
-      `${etDate},${r.sym},${r.cat},${r.price.toFixed(2)},${r.ch.toFixed(2)},${r.volty.toFixed(2)},${r.v}\n`,
+      `${etDate},${r.sym},${r.cat},${r.price.toFixed(2)},${r.ch.toFixed(2)},${r.volty.toFixed(2)},${r.v},${ctx.get(r.sym)?.score ?? 0},${csvSafe(ctx.get(r.sym)?.why)}\n`,
     );
   }
   console.log(`\nWatchlist for ${etDate} (${final.length} names) -> ${FILE}\n`);
   for (const r of final)
     console.log(
-      `  ${r.sym.padEnd(6)} ${r.cat.padEnd(16)} $${r.price.toFixed(2).padStart(8)}  ${r.ch >= 0 ? "+" : ""}${r.ch.toFixed(1)}%  vol±${r.volty.toFixed(1)}%`,
+      `  ${r.sym.padEnd(6)} ${r.cat.padEnd(16)} $${r.price.toFixed(2).padStart(8)}  ${r.ch >= 0 ? "+" : ""}${r.ch.toFixed(1)}%  vol±${r.volty.toFixed(1)}%  news ${ctx.get(r.sym)?.score ?? 0} ${ctx.get(r.sym)?.why ?? ""}`,
     );
 }
 

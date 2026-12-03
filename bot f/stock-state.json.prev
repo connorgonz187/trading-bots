@@ -1,0 +1,42 @@
+{
+  "date": "2026-12-02",
+  "entered": {
+    "SNAP": {
+      "side": "short",
+      "qty": 256,
+      "entry": 5.8,
+      "stop": 6.005,
+      "target": 4.834999999999998,
+      "risk": 49.92000000000007,
+      "exitedQty": 0,
+      "t": 1796224203287,
+      "signal": 5.81
+    },
+    "SNDK": {
+      "side": "short",
+      "qty": 19,
+      "entry": 87.337895,
+      "stop": 89.89,
+      "target": 74.41000000000001,
+      "risk": 49.01999999999997,
+      "exitedQty": 19,
+      "t": 1796224806814,
+      "signal": 87.31
+    }
+  },
+  "exited": {
+    "SNDK": true
+  },
+  "realizedPnl": -49.82998899999997,
+  "shortable": {
+    "SNAP": true,
+    "SNDK": true
+  },
+  "etb": {
+    "SNAP": true,
+    "SNDK": true
+  },
+  "shortBlocked": false,
+  "unpricedRisk": 0,
+  "equity": 99469.86
+}
